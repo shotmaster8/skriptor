@@ -3,20 +3,43 @@
 // (sichtbar in jedem PDF-Programm) und legt zusätzlich die bearbeitbaren Daten als JSON
 // im Dokumentkatalog ab. Beim erneuten Öffnen wird die Ebene entfernt und aus dem JSON neu aufgebaut.
 import {
-  PDFDocument, PDFName, PDFArray, PDFDict, PDFRawStream, PDFStream, PDFRef, PDFNumber,
+  PDFDocument, PDFName, PDFArray, PDFDict, PDFRawStream, PDFStream, PDFRef,
   StandardFonts, degrees, decodePDFRawStream,
 } from '../vendor/pdf-lib.esm.min.js';
+import fontkit from '../vendor/fontkit.es.min.js';
 import { inkOutline } from './ink.js';
 
 const MARK = PDFName.of('SkriptorLayer');
 const DATA_KEY = PDFName.of('SkriptorData');
-const FONT_NAME = 'SkF1';
 const GS_NAME = 'SkGS1';
+const base = new URL('../', import.meta.url);
+
+// Schriften für Textfelder. Standardschriften brauchen keine Einbettung,
+// die beiden anderen werden vollständig eingebettet (Teilmengen sind bei pdf-lib unzuverlässig).
+export const FONTS = {
+  sans: { label: 'Sans', css: 'Arial, "Liberation Sans", Helvetica, sans-serif', std: [StandardFonts.Helvetica, StandardFonts.HelveticaBold] },
+  serif: { label: 'Serif', css: '"Times New Roman", "Liberation Serif", Tinos, Times, serif', std: [StandardFonts.TimesRoman, StandardFonts.TimesRomanBold] },
+  mono: { label: 'Schreibmaschine', css: '"Courier New", "Liberation Mono", Cousine, Courier, monospace', std: [StandardFonts.Courier, StandardFonts.CourierBold] },
+  hand: { label: 'Handschrift', css: '"Sk Caveat", cursive', file: ['Caveat_400Regular.ttf', 'Caveat_700Bold.ttf'] },
+  round: { label: 'Rund', css: '"Sk Nunito", sans-serif', file: ['Nunito_400Regular.ttf', 'Nunito_700Bold.ttf'] },
+};
+
+const fileCache = new Map();
+async function fontBytes(name) {
+  if (!fileCache.has(name)) {
+    fileCache.set(name, fetch(new URL('vendor/fonts/' + name, base)).then((r) => {
+      if (!r.ok) throw new Error('Schrift fehlt: ' + name);
+      return r.arrayBuffer();
+    }));
+  }
+  return fileCache.get(name);
+}
 
 export class PdfFile {
   constructor(doc) {
     this.doc = doc;
-    this.font = null;
+    this.fonts = {};
+    doc.registerFontkit(fontkit);
   }
 
   static async open(bytes) {
@@ -28,6 +51,16 @@ export class PdfFile {
     // Bytes für die Anzeige: ohne eigene Ebene, sonst würde doppelt gezeichnet.
     const displayBytes = stripped ? await doc.save({ useObjectStreams: false }) : bytes;
     return { file: f, data, displayBytes };
+  }
+
+  // Neues Notizbuch mit einer Vorlagenseite
+  static async createNotebook(template, size = [595.28, 841.89]) {
+    const doc = await PDFDocument.create();
+    doc.setTitle('Notizbuch');
+    doc.setCreator('Skriptor');
+    const page = doc.addPage(size);
+    drawTemplate(doc, page, template);
+    return await doc.save({ useObjectStreams: false });
   }
 
   readData() {
@@ -71,13 +104,45 @@ export class PdfFile {
     return changed;
   }
 
+  // Bytes für die Anzeige nach Änderungen an der Seitenstruktur
+  async displayBytes() {
+    this.stripLayers();
+    return await this.doc.save({ useObjectStreams: false });
+  }
+
+  insertBlankPage(index, size, template) {
+    const page = this.doc.insertPage(index, size);
+    drawTemplate(this.doc, page, template);
+  }
+
+  removePage(index) {
+    this.doc.removePage(index);
+  }
+
+  async font(key, bold) {
+    const id = key + (bold ? 'B' : '');
+    if (this.fonts[id]) return this.fonts[id];
+    const def = FONTS[key] || FONTS.sans;
+    let f;
+    if (def.std) f = await this.doc.embedFont(def.std[bold ? 1 : 0]);
+    else f = await this.doc.embedFont(await fontBytes(def.file[bold ? 1 : 0]), { subset: false, features: { calt: false, liga: false, clig: false, dlig: false, rlig: false, salt: false } });
+    this.fonts[id] = f;
+    return f;
+  }
+
   // state: { rotations: number[], annots: {[i]: [...]}, ocr: {[i]: {src, rot, words}} }
   async save(state) {
     const doc = this.doc;
     const ctx = doc.context;
     this.stripLayers();
-    if (!this.font) this.font = await doc.embedFont(StandardFonts.Helvetica);
-    const font = this.font;
+    const helv = await this.font('sans', false);
+    const used = new Set();
+    for (const k in state.annots) for (const a of state.annots[k]) if (a.t === 'tx') used.add((FONTS[a.font] ? a.font : 'sans') + '|' + (a.bold ? 1 : 0));
+    const fonts = {};
+    for (const u of used) {
+      const [k, b] = u.split('|');
+      fonts[u] = { font: await this.font(k, b === '1'), name: 'SkF_' + k + (b === '1' ? 'B' : '') };
+    }
     const pages = doc.getPages();
     const gs = ctx.obj({ Type: 'ExtGState', BM: 'Multiply', CA: 1, ca: 1 });
 
@@ -87,14 +152,21 @@ export class PdfFile {
       const annots = state.annots[i] || [];
       const ocr = state.ocr[i];
       const ops = [];
-      if (ocr && ocr.src === 'ocr' && ocr.words.length) ops.push(invisibleText(ocr, font));
-      for (const a of annots) ops.push(annotOps(a, font));
+      const pageFonts = new Map();
+      if (ocr && ocr.src === 'ocr' && ocr.words.length) { ops.push(invisibleText(ocr, helv, 'SkF_sans')); pageFonts.set('SkF_sans', helv); }
+      for (const a of annots) {
+        if (a.t === 'tx') {
+          const f = fonts[(FONTS[a.font] ? a.font : 'sans') + '|' + (a.bold ? 1 : 0)];
+          pageFonts.set(f.name, f.font);
+          ops.push(textOps(a, f.font, f.name));
+        } else ops.push(annotOps(a));
+      }
       const body = ops.filter(Boolean).join('\n');
       if (!body) return;
 
       const { Resources, Contents } = page.node.normalizedEntries();
-      const fonts = Resources.lookup(PDFName.of('Font'), PDFDict);
-      fonts.set(PDFName.of(FONT_NAME), font.ref);
+      const fd = Resources.lookup(PDFName.of('Font'), PDFDict);
+      for (const [name, f] of pageFonts) fd.set(PDFName.of(name), f.ref);
       const gss = Resources.lookup(PDFName.of('ExtGState'), PDFDict);
       gss.set(PDFName.of(GS_NAME), gs);
 
@@ -125,21 +197,23 @@ export function hexToRgb(hex) {
 }
 const rgb = (hex) => hexToRgb(hex).map(n).join(' ');
 
-const encCache = new Map();
+const encCaches = new WeakMap();
 function safeHex(font, text) {
+  let cache = encCaches.get(font);
+  if (!cache) encCaches.set(font, (cache = new Map()));
   let out = '';
   for (const ch of text) {
-    let ok = encCache.get(ch);
+    let ok = cache.get(ch);
     if (ok === undefined) {
       try { font.encodeText(ch); ok = true; } catch { ok = false; }
-      encCache.set(ch, ok);
+      cache.set(ch, ok);
     }
     out += ok ? ch : (ch === '\t' ? ' ' : '?');
   }
   return { str: out, hex: font.encodeText(out).toString() };
 }
 
-function annotOps(a, font) {
+function annotOps(a) {
   switch (a.t) {
     case 'hl': {
       const rs = a.rects.map(([x0, y0, x1, y1]) => `${n(x0)} ${n(y0)} ${n(x1 - x0)} ${n(y1 - y0)} re`).join(' ');
@@ -156,26 +230,28 @@ function annotOps(a, font) {
       const p = o.map((pt, i) => `${n(pt[0])} ${n(pt[1])} ${i ? 'l' : 'm'}`).join(' ');
       return `q ${rgb(a.color)} rg ${p} h f Q`;
     }
-    case 'tx': {
-      const lines = a.text.split('\n');
-      const th = (a.rot * Math.PI) / 180;
-      const c = Math.cos(th), s = Math.sin(th);
-      const lh = a.size * 1.25;
-      let out = `q ${rgb(a.color)} rg BT 0 Tr 100 Tz /${FONT_NAME} ${n(a.size)} Tf`;
-      lines.forEach((ln, i) => {
-        const d = a.size * 0.97 + i * lh; // Abstand von oben bis zur Grundlinie
-        const x = a.x + s * d, y = a.y - c * d;
-        const { hex } = safeHex(font, ln);
-        out += ` ${n(c)} ${n(s)} ${n(-s)} ${n(c)} ${n(x)} ${n(y)} Tm ${hex} Tj`;
-      });
-      return out + ' ET Q';
-    }
   }
   return '';
 }
 
+function textOps(a, font, name) {
+  const lines = a.text.split('\n');
+  const th = (a.rot * Math.PI) / 180;
+  const c = Math.cos(th), s = Math.sin(th);
+  const lh = a.size * 1.25;
+  const bl = a.bl || 0.97; // Abstand Oberkante → Grundlinie (in der App gemessen)
+  let out = `q ${rgb(a.color)} rg BT 0 Tr 100 Tz /${name} ${n(a.size)} Tf`;
+  lines.forEach((ln, i) => {
+    const d = a.size * bl + i * lh;
+    const x = a.x + s * d, y = a.y - c * d;
+    const { hex } = safeHex(font, ln);
+    out += ` ${n(c)} ${n(s)} ${n(-s)} ${n(c)} ${n(x)} ${n(y)} Tm ${hex} Tj`;
+  });
+  return out + ' ET Q';
+}
+
 // Unsichtbare Textebene aus der Texterkennung, damit auch andere Programme durchsuchen/kopieren können.
-function invisibleText(ocr, font) {
+function invisibleText(ocr, font, name) {
   const r = ((ocr.rot || 0) % 360 + 360) % 360;
   const th = (r * Math.PI) / 180;
   const c = Math.cos(th), s = Math.sin(th);
@@ -192,9 +268,37 @@ function invisibleText(ocr, font) {
     const nat = font.widthOfTextAtSize(str, size) || 1;
     const tz = (len / nat) * 100;
     const org = { 0: [x0, y0], 90: [x1, y0], 180: [x1, y1], 270: [x0, y1] }[r] || [x0, y0];
-    const off = h * 0.2; // Grundlinie leicht über der Unterkante
+    const off = h * 0.2;
     const ox = org[0] - s * off, oy = org[1] + c * off;
-    out += ` /${FONT_NAME} ${n(size)} Tf ${n(tz)} Tz ${n(c)} ${n(s)} ${n(-s)} ${n(c)} ${n(ox)} ${n(oy)} Tm ${hex} Tj`;
+    out += ` /${name} ${n(size)} Tf ${n(tz)} Tz ${n(c)} ${n(s)} ${n(-s)} ${n(c)} ${n(ox)} ${n(oy)} Tm ${hex} Tj`;
   }
   return out + ' 0 Tr ET Q';
+}
+
+// Papiervorlagen wie bei GoodNotes (fester Seiteninhalt)
+export const TEMPLATES = { blank: 'Leer', grid: 'Kariert', lined: 'Liniert', dotted: 'Gepunktet' };
+function drawTemplate(doc, page, template) {
+  const { width: W, height: H } = page.getSize();
+  const mm = 72 / 25.4;
+  let ops = '';
+  if (template === 'grid') {
+    const s = 5 * mm;
+    ops += '0.80 0.84 0.89 RG 0.45 w ';
+    for (let x = (W % s) / 2; x <= W; x += s) ops += `${n(x)} 0 m ${n(x)} ${n(H)} l `;
+    for (let y = (H % s) / 2; y <= H; y += s) ops += `0 ${n(y)} m ${n(W)} ${n(y)} l `;
+    ops += 'S';
+  } else if (template === 'lined') {
+    const s = 8 * mm, top = 22 * mm;
+    ops += '0.78 0.83 0.90 RG 0.6 w ';
+    for (let y = H - top; y > 12 * mm; y -= s) ops += `${n(12 * mm)} ${n(y)} m ${n(W - 12 * mm)} ${n(y)} l `;
+    ops += 'S 0.95 0.6 0.6 RG 0.6 w ' + `${n(25 * mm)} 0 m ${n(25 * mm)} ${n(H)} l S`;
+  } else if (template === 'dotted') {
+    const s = 5 * mm, d = 1.1;
+    ops += '0.62 0.66 0.72 rg ';
+    for (let x = (W % s) / 2; x <= W; x += s) for (let y = (H % s) / 2; y <= H; y += s) ops += `${n(x - d / 2)} ${n(y - d / 2)} ${n(d)} ${n(d)} re `;
+    ops += 'f';
+  }
+  if (!ops) return;
+  const ref = doc.context.register(doc.context.flateStream('q ' + ops + ' Q'));
+  page.node.addContentStream(ref);
 }

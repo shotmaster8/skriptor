@@ -35,10 +35,23 @@ export async function recognize(canvas, toPdf) {
           if (!t || w.confidence < 25) continue;
           const a = toPdf(w.bbox.x0, w.bbox.y0);
           const c = toPdf(w.bbox.x1, w.bbox.y1);
-          words.push([
+          const entry = [
             Math.min(a[0], c[0]), Math.min(a[1], c[1]), Math.max(a[0], c[0]), Math.max(a[1], c[1]),
             line, t,
-          ]);
+          ];
+          // Zeichengrenzen (für buchstabengenaues Markieren), kompakt als 2-stellige Prozentwerte
+          const sy = w.symbols || [];
+          const chars = [...t];
+          const W = w.bbox.x1 - w.bbox.x0;
+          if (chars.length > 1 && sy.length === chars.length && W > 0) {
+            let s = '';
+            for (let j = 0; j < sy.length - 1; j++) {
+              const b = (sy[j].bbox.x1 + sy[j + 1].bbox.x0) / 2;
+              s += String(Math.max(0, Math.min(99, Math.round(((b - w.bbox.x0) / W) * 100)))).padStart(2, '0');
+            }
+            entry.push(s);
+          }
+          words.push(entry);
           any = true;
         }
         if (any) line++;
