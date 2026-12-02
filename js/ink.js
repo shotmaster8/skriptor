@@ -33,10 +33,16 @@ export function distToSeg(px, py, ax, ay, bx, by) {
   return Math.hypot(px - x, py - y);
 }
 
+// Markierungsfläche: [x0,y0,x1,y1] oder Viereck [x,y × 4] (schiefe Zeile)
+export function rectBox(r) {
+  if (r.length !== 8) return r;
+  const xs = [r[0], r[2], r[4], r[6]], ys = [r[1], r[3], r[5], r[7]];
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
 export function bbox(a) {
   if (a.t === 'hl') {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    for (const r of a.rects) { x0 = Math.min(x0, r[0]); y0 = Math.min(y0, r[1]); x1 = Math.max(x1, r[2]); y1 = Math.max(y1, r[3]); }
+    for (const q of a.rects) { const r = rectBox(q); x0 = Math.min(x0, r[0]); y0 = Math.min(y0, r[1]); x1 = Math.max(x1, r[2]); y1 = Math.max(y1, r[3]); }
     return [x0, y0, x1, y1];
   }
   if (a.t === 'ink' || a.t === 'mk') {
@@ -50,7 +56,7 @@ export function bbox(a) {
 }
 
 export function hit(a, x, y, r) {
-  if (a.t === 'hl') return a.rects.some((q) => x >= q[0] - r && x <= q[2] + r && y >= q[1] - r && y <= q[3] + r);
+  if (a.t === 'hl') return a.rects.some((q0) => { const q = rectBox(q0); return x >= q[0] - r && x <= q[2] + r && y >= q[1] - r && y <= q[3] + r; });
   if (a.t === 'ink' || a.t === 'mk') {
     const lim = r + a.w / 2;
     const p = a.pts;
@@ -86,6 +92,19 @@ export function erasePartial(a, x, y, r) {
   if (a.t === 'hl') {
     const rects = [];
     for (const q of a.rects) {
+      if (q.length === 8) {
+        // Viereck p0→p1 (oben), p3→p2 (unten): entlang der Zeile ausschneiden
+        const [ax, ay, bx, by, cx, cy, dx, dy] = q;
+        const ux = bx - ax, uy = by - ay, L = Math.hypot(ux, uy) || 1;
+        const bb = rectBox(q);
+        if (!(x >= bb[0] - r && x <= bb[2] + r && y >= bb[1] - r && y <= bb[3] + r)) { rects.push(q); continue; }
+        const t = ((x - ax) * ux + (y - ay) * uy) / (L * L), dt = r / L;
+        const at = (t1) => [ax + ux * t1, ay + uy * t1, dx + (cx - dx) * t1, dy + (cy - dy) * t1];
+        const t0 = t - dt, t1 = t + dt;
+        if (t0 > 0.01) { const e = at(Math.min(1, t0)); rects.push([ax, ay, e[0], e[1], e[2], e[3], dx, dy]); }
+        if (t1 < 0.99) { const st = at(Math.max(0, t1)); rects.push([st[0], st[1], bx, by, cx, cy, st[2], st[3]]); }
+        continue;
+      }
       const [x0, y0, x1, y1] = q;
       const touched = x >= x0 - r && x <= x1 + r && y >= y0 - r && y <= y1 + r;
       if (!touched) { rects.push(q); continue; }
@@ -120,7 +139,7 @@ function densify(pts, step) {
 }
 
 export function translate(a, dx, dy) {
-  if (a.t === 'hl') return { ...a, rects: a.rects.map((q) => [q[0] + dx, q[1] + dy, q[2] + dx, q[3] + dy]) };
+  if (a.t === 'hl') return { ...a, rects: a.rects.map((q) => q.map((v, j) => v + (j % 2 ? dy : dx))) };
   if (a.t === 'ink' || a.t === 'mk') return { ...a, pts: a.pts.map((p) => { const q = p.slice(); q[0] += dx; q[1] += dy; return q; }) };
   if (a.t === 'tx') return { ...a, x: a.x + dx, y: a.y + dy, _bbox: undefined };
   return a;

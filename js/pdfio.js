@@ -216,7 +216,9 @@ function safeHex(font, text) {
 function annotOps(a) {
   switch (a.t) {
     case 'hl': {
-      const rs = a.rects.map(([x0, y0, x1, y1]) => `${n(x0)} ${n(y0)} ${n(x1 - x0)} ${n(y1 - y0)} re`).join(' ');
+      const rs = a.rects.map((q) => (q.length === 8
+        ? `${n(q[0])} ${n(q[1])} m ${n(q[2])} ${n(q[3])} l ${n(q[4])} ${n(q[5])} l ${n(q[6])} ${n(q[7])} l h`
+        : `${n(q[0])} ${n(q[1])} ${n(q[2] - q[0])} ${n(q[3] - q[1])} re`)).join(' ');
       return `q /${GS_NAME} gs ${rgb(a.color)} rg ${rs} f Q`;
     }
     case 'mk': {
