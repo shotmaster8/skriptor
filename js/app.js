@@ -1,7 +1,7 @@
 // Skriptor – PDF-Editor für eingescannte Skripte.
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 import { PdfFile, FONTS, TEMPLATES } from './pdfio.js';
-import { inkOutline, hit, bbox, erasePartial, translate, straightLine, uid } from './ink.js';
+import { inkOutline, hit, bbox, erasePartial, translate, straightLine, uid, PEN_KINDS } from './ink.js';
 import { recognize } from './ocr.js';
 import * as store from './store.js';
 
@@ -41,7 +41,7 @@ const PALETTE = [
 
 const DEFAULTS = {
   tool: 'pen',
-  pen: { color: '#1d1d1f', w: 1.2, favs: ['#1d1d1f', '#0a5cd6', '#d62b2b', '#1f8a3b', '#e07b00', '#7b3fd1'] },
+  pen: { color: '#1d1d1f', w: 1.2, kind: 'fountain', favs: ['#1d1d1f', '#0a5cd6', '#d62b2b', '#1f8a3b', '#e07b00', '#7b3fd1'] },
   marker: { color: '#ffe066', w: 12, snap: true, favs: ['#ffe066', '#a6f0a0', '#ffb3d1', '#a8d8ff', '#ffc38a', '#d4b8ff'] },
   eraser: { mode: 'stroke', r: 8 },
   text: { color: '#1d1d1f', size: 12, font: 'sans', bold: false, favs: ['#1d1d1f', '#0a5cd6', '#d62b2b', '#1f8a3b', '#e07b00', '#7b3fd1'] },
@@ -828,6 +828,19 @@ function buildThumbs(d) {
     b.style.aspectRatio = vp.width + ' / ' + vp.height;
     el('canvas', '', b);
     el('span', '', t).textContent = i + 1;
+    if (!d.readOnly) {
+      const acts = el('div', 'thumb-acts', b);
+      const mk = (icon, title, fn, cls = '') => {
+        const x = el('button', cls, acts);
+        x.innerHTML = `<svg><use href="#${icon}"/></svg>`; x.title = title;
+        x.onclick = (e) => { e.stopPropagation(); fn(x); };
+      };
+      mk('i-rotate', 'Seite drehen', () => { d.current = i; rotatePages([i], 90); });
+      mk('i-trash', 'Seite löschen', async (x) => {
+        const ok = await confirmPop(x, `Seite ${i + 1} wirklich löschen? Das lässt sich nicht rückgängig machen.`, 'Löschen');
+        if (ok) deletePage(d, i);
+      }, 'danger');
+    }
     t.onclick = () => goToPage(i, d);
     d.thumbIo.observe(t);
   });
@@ -871,30 +884,129 @@ function scheduleThumbRefresh(d = D) {
 
 // ---------- Wörter & Zeichen ----------
 // Wort: [x0,y0,x1,y1,zeile,text,(zeichengrenzen)]
-const lineCache = new WeakMap();
+// Die Texterkennung fasst bei Doppelseiten/Spalten manchmal Zeilen beider Seiten zusammen.
+// Deshalb werden Zeilen hier in "Segmente" zerlegt: große Lücken oder Höhensprünge beginnen ein neues Segment.
+// Markierungen folgen außerdem der lokalen Zeilenhöhe (Fenster aus Nachbarwörtern), damit sie auch bei
+// schiefen oder gewölbten Buchseiten genau auf der Zeile liegen.
+const segCache = new WeakMap();
 function wordsOf(i, d = D) { return d.ocr[i] && d.ocr[i].words && d.ocr[i].words.length ? d.ocr[i].words : null; }
-function linesOf(words) {
-  let m = lineCache.get(words);
-  if (m) return m;
-  m = new Map();
+function segsOf(words) {
+  let S = segCache.get(words);
+  if (S) return S;
+  // 1. Ausrichtung & Leserichtung je Originalzeile
+  const lines = new Map();
   for (const w of words) {
-    const l = m.get(w[4]);
-    if (!l) m.set(w[4], { r: [w[0], w[1], w[2], w[3]], first: w, last: w });
+    const l = lines.get(w[4]);
+    if (!l) lines.set(w[4], { r: [w[0], w[1], w[2], w[3]], first: w, last: w });
     else { const r = l.r; r[0] = Math.min(r[0], w[0]); r[1] = Math.min(r[1], w[1]); r[2] = Math.max(r[2], w[2]); r[3] = Math.max(r[3], w[3]); l.last = w; }
   }
-  for (const l of m.values()) {
+  for (const l of lines.values()) {
     const r = l.r;
-    const horiz = r[2] - r[0] >= r[3] - r[1];
-    let sign = 1;
+    l.horiz = r[2] - r[0] >= r[3] - r[1];
+    l.sign = 1;
     if (l.first !== l.last) {
-      const a = horiz ? (l.first[0] + l.first[2]) / 2 : (l.first[1] + l.first[3]) / 2;
-      const b = horiz ? (l.last[0] + l.last[2]) / 2 : (l.last[1] + l.last[3]) / 2;
-      sign = b >= a ? 1 : -1;
-    } else sign = horiz ? 1 : 1;
-    l.horiz = horiz; l.sign = sign;
+      const a = l.horiz ? (l.first[0] + l.first[2]) / 2 : (l.first[1] + l.first[3]) / 2;
+      const b = l.horiz ? (l.last[0] + l.last[2]) / 2 : (l.last[1] + l.last[3]) / 2;
+      l.sign = b >= a ? 1 : -1;
+    }
   }
-  lineCache.set(words, m);
-  return m;
+  // 2. Segmente
+  const segOf = new Int32Array(words.length);
+  const segs = [];
+  let cur = null;
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k];
+    const L = lines.get(w[4]);
+    const h = L.horiz ? w[3] - w[1] : w[2] - w[0];
+    const cc = L.horiz ? (w[1] + w[3]) / 2 : (w[0] + w[2]) / 2;
+    if (cur && cur.line === w[4]) {
+      const p = words[k - 1];
+      const gap = L.horiz ? (L.sign > 0 ? w[0] - p[2] : p[0] - w[2]) : (L.sign > 0 ? w[1] - p[3] : p[1] - w[3]);
+      const href = cur.hSum / cur.words.length;
+      const pc = L.horiz ? (p[1] + p[3]) / 2 : (p[0] + p[2]) / 2;
+      if (gap > 2.2 * href || gap < -1.2 * href || Math.abs(cc - pc) > 0.75 * Math.max(href, h)) cur = null;
+    } else cur = null;
+    if (!cur) { cur = { line: w[4], horiz: L.horiz, sign: L.sign, words: [], hSum: 0 }; segs.push(cur); }
+    segOf[k] = segs.length - 1;
+    cur.words.push(k);
+    cur.hSum += h;
+  }
+  // 3. Spalten erkennen und Lesereihenfolge pro Spalte aufbauen (nicht Zeile für Zeile über beide Seiten)
+  for (const g of segs) {
+    let lo = Infinity, hi = -Infinity, c = 0;
+    for (const k of g.words) {
+      const w = words[k];
+      lo = Math.min(lo, g.horiz ? w[0] : w[1]); hi = Math.max(hi, g.horiz ? w[2] : w[3]);
+      c += g.horiz ? (w[1] + w[3]) / 2 : (w[0] + w[2]) / 2;
+    }
+    g.lo = lo; g.hi = hi; g.cMid = c / g.words.length;
+  }
+  const parent = segs.map((_, i) => i);
+  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
+  for (let a = 0; a < segs.length; a++) {
+    for (let b = a + 1; b < segs.length; b++) {
+      const A = segs[a], B = segs[b];
+      if (A.horiz !== B.horiz) continue;
+      const la = A.hi - A.lo, lb = B.hi - B.lo;
+      if (Math.max(la, lb) > 2.2 * Math.min(la, lb) && Math.min(la, lb) > 0) {
+        // sehr unterschiedliche Längen (z. B. Überschrift über beide Spalten) verbinden keine Spalten
+        if (Math.min(la, lb) < 0.35 * Math.max(la, lb)) continue;
+      }
+      const ov = Math.min(A.hi, B.hi) - Math.max(A.lo, B.lo);
+      if (ov > 0.3 * Math.min(la, lb)) parent[find(a)] = find(b);
+    }
+  }
+  const cols = new Map();
+  segs.forEach((g, i) => { const r = find(i); if (!cols.has(r)) cols.set(r, []); cols.get(r).push(g); });
+  const downKey = (g) => (g.horiz ? -g.sign * g.cMid : g.sign * g.cMid);
+  const colList = [...cols.values()].map((list) => {
+    list.sort((a, b) => downKey(a) - downKey(b));
+    const sg = list[0].sign;
+    const key = sg > 0 ? Math.min(...list.map((g) => g.lo)) : -Math.max(...list.map((g) => g.hi));
+    const top = Math.min(...list.map(downKey));
+    return { list, key, top };
+  });
+  // Spalten von links nach rechts; nahezu gleicher Anfang → die weiter oben zuerst
+  const span = Math.max(1, ...segs.map((g) => g.hi)) - Math.min(...segs.map((g) => g.lo));
+  colList.sort((a, b) => (Math.abs(a.key - b.key) < span * 0.04 ? a.top - b.top : a.key - b.key));
+  const order = [];
+  for (const c of colList) for (const g of c.list) for (const k of g.words) order.push(k);
+  const rank = new Int32Array(words.length);
+  order.forEach((k, r) => (rank[k] = r));
+  S = { segOf, segs, band: new Map(), order, rank };
+  segCache.set(words, S);
+  return S;
+}
+// Lokales Zeilenband (quer zur Schreibrichtung) für Wort k
+function bandOf(words, S, k) {
+  let b = S.band.get(k);
+  if (b) return b;
+  const seg = S.segs[S.segOf[k]];
+  // Gerade Zeile → ein gemeinsames Band für das ganze Segment (saubere, gleich hohe Markierung)
+  if (seg.flat === undefined) {
+    let lo = Infinity, hi = -Infinity;
+    const hs = [];
+    for (const j of seg.words) {
+      const w = words[j];
+      lo = Math.min(lo, seg.horiz ? w[1] : w[0]); hi = Math.max(hi, seg.horiz ? w[3] : w[2]);
+      hs.push(seg.horiz ? w[3] - w[1] : w[2] - w[0]);
+    }
+    hs.sort((a, b) => a - b);
+    const med = hs[hs.length >> 1] || 1;
+    seg.flat = hi - lo <= 1.45 * med ? [lo, hi] : null;
+  }
+  if (seg.flat) { S.band.set(k, seg.flat); return seg.flat; }
+  const idx = seg.words.indexOf(k);
+  const from = Math.max(0, idx - 2), to = Math.min(seg.words.length - 1, idx + 2);
+  let lo = Infinity, hi = -Infinity;
+  for (let j = from; j <= to; j++) {
+    const w = words[seg.words[j]];
+    lo = Math.min(lo, seg.horiz ? w[1] : w[0]);
+    hi = Math.max(hi, seg.horiz ? w[3] : w[2]);
+  }
+  b = [lo, hi];
+  S.band.set(k, b);
+  return b;
 }
 function rectDist(r, x, y) {
   const dx = Math.max(r[0] - x, 0, x - r[2]);
@@ -909,57 +1021,84 @@ function boundaryFrac(w, c) {
   if (w[6] && w[6].length === (n - 1) * 2) return parseInt(w[6].substr((c - 1) * 2, 2), 10) / 100;
   return c / n;
 }
+// Lage entlang der Schreibrichtung für Bruchteil f eines Wortes
+function alongPos(w, seg, f) {
+  const a0 = seg.horiz ? w[0] : w[1], a1 = seg.horiz ? w[2] : w[3];
+  return seg.sign > 0 ? a0 + (a1 - a0) * f : a1 - (a1 - a0) * f;
+}
 // Position (Wort + Zeichengrenze) am Punkt
 function posAt(words, x, y, tol) {
-  const lines = linesOf(words);
+  const S = segsOf(words);
   let best = -1, bd = Infinity;
   for (let k = 0; k < words.length; k++) {
     const w = words[k];
-    const l = lines.get(w[4]);
-    const r = l.horiz ? [w[0], l.r[1], w[2], l.r[3]] : [l.r[0], w[1], l.r[2], w[3]];
+    const seg = S.segs[S.segOf[k]];
+    const b = bandOf(words, S, k);
+    const r = seg.horiz ? [w[0], b[0], w[2], b[1]] : [b[0], w[1], b[1], w[3]];
     const dd = rectDist(r, x, y);
     if (dd < bd) { bd = dd; best = k; }
   }
   if (bd > tol) return null;
-  const w = words[best], l = lines.get(w[4]);
-  const len = l.horiz ? w[2] - w[0] : w[3] - w[1];
-  let f = l.horiz ? (x - w[0]) / len : (y - w[1]) / len;
-  if (l.sign < 0) f = 1 - f;
+  const w = words[best], seg = S.segs[S.segOf[best]];
+  const a0 = seg.horiz ? w[0] : w[1], a1 = seg.horiz ? w[2] : w[3];
+  let f = ((seg.horiz ? x : y) - a0) / Math.max(1e-6, a1 - a0);
+  if (seg.sign < 0) f = 1 - f;
   f = Math.max(0, Math.min(1, f));
   const n = charsOf(w);
   let c = 0, cd = Infinity;
   for (let j = 0; j <= n; j++) { const dj = Math.abs(boundaryFrac(w, j) - f); if (dj < cd) { cd = dj; c = j; } }
   return { k: best, c };
 }
-const cmpPos = (a, b) => a.k - b.k || a.c - b.c;
+function cmpPos(a, b, words) {
+  if (a.k === b.k) return a.c - b.c;
+  const R = segsOf(words).rank;
+  return R[a.k] - R[b.k];
+}
 function rectsForRange(words, A, B) {
-  const lines = linesOf(words);
-  let [s, e] = cmpPos(A, B) <= 0 ? [A, B] : [B, A];
-  const per = new Map();
-  for (let k = s.k; k <= e.k; k++) {
+  const S = segsOf(words);
+  const [s, e] = cmpPos(A, B, words) <= 0 ? [A, B] : [B, A];
+  const out = [];
+  let last = null;
+  const r0 = S.rank[s.k], r1 = S.rank[e.k];
+  for (let r = r0; r <= r1; r++) {
+    const k = S.order[r];
     const w = words[k];
     const n = charsOf(w);
     const c0 = k === s.k ? s.c : 0, c1 = k === e.k ? e.c : n;
     if (c1 <= c0) continue;
-    const l = lines.get(w[4]);
-    let f0 = boundaryFrac(w, c0), f1 = boundaryFrac(w, c1);
-    if (l.sign < 0) [f0, f1] = [1 - f1, 1 - f0];
-    const r = l.horiz ? [w[0] + (w[2] - w[0]) * f0, w[1], w[0] + (w[2] - w[0]) * f1, w[3]] : [w[0], w[1] + (w[3] - w[1]) * f0, w[2], w[1] + (w[3] - w[1]) * f1];
-    const cur = per.get(w[4]);
-    if (!cur) per.set(w[4], r);
-    else { cur[0] = Math.min(cur[0], r[0]); cur[1] = Math.min(cur[1], r[1]); cur[2] = Math.max(cur[2], r[2]); cur[3] = Math.max(cur[3], r[3]); }
+    const si = S.segOf[k], seg = S.segs[si];
+    const p0 = alongPos(w, seg, boundaryFrac(w, c0)), p1 = alongPos(w, seg, boundaryFrac(w, c1));
+    let lo = Math.min(p0, p1), hi = Math.max(p0, p1);
+    // Lücke bis zum nächsten markierten Wort im selben Segment füllen
+    const nk = r < r1 ? S.order[r + 1] : -1;
+    if (c1 === n && nk >= 0 && S.segOf[nk] === si) {
+      const nw = words[nk];
+      const nc = nk === e.k ? e.c : charsOf(nw);
+      if (nc > 0) {
+        const ns = alongPos(nw, seg, 0);
+        if (seg.sign > 0) hi = Math.max(hi, ns); else lo = Math.min(lo, ns);
+      }
+    }
+    const b = bandOf(words, S, k);
+    const pad = (b[1] - b[0]) * 0.07;
+    const c0x = b[0] - pad, c1x = b[1] + pad;
+    if (last && last.si === si && Math.abs(last.c0 - c0x) < 0.8 && Math.abs(last.c1 - c1x) < 0.8) {
+      // gleiche Höhe → Rechteck verlängern
+      last.lo = Math.min(last.lo, lo); last.hi = Math.max(last.hi, hi);
+      last.c0 = Math.min(last.c0, c0x); last.c1 = Math.max(last.c1, c1x);
+    } else {
+      if (last && last.si === si) {
+        // angrenzende Stücke nahtlos aneinander (keine Überlappung → keine dunkleren Streifen)
+        if (seg.sign > 0) lo = Math.max(lo, last.hi); else hi = Math.min(hi, last.lo);
+      }
+      last = { si, horiz: seg.horiz, lo, hi, c0: c0x, c1: c1x };
+      out.push(last);
+    }
   }
-  const out = [];
-  for (const [lid, r] of per) {
-    const l = lines.get(lid).r;
-    const horiz = lines.get(lid).horiz;
-    const h = horiz ? l[3] - l[1] : l[2] - l[0];
-    const pad = h * 0.12;
-    out.push(horiz ? [r[0] - pad * 0.3, l[1] - pad, r[2] + pad * 0.3, l[3] + pad] : [l[0] - pad, r[1] - pad * 0.3, l[2] + pad, r[3] + pad * 0.3]);
-  }
-  return out;
+  return out.filter((q) => q.hi > q.lo).map((q) => (q.horiz ? [q.lo, q.c0, q.hi, q.c1] : [q.c0, q.lo, q.c1, q.hi]));
 }
 const wholeWords = (words, a, b) => rectsForRange(words, { k: a, c: 0 }, { k: b, c: charsOf(words[b]) });
+const orderOf = (words) => segsOf(words).order;
 
 // Eingebetteter Text (digitale PDFs) als Wörter
 async function nativeWords(d, i) {
@@ -1069,11 +1208,14 @@ function runSearch(q, keep = false, d = D) {
       if (!words) continue;
       let text = '';
       const map = [];
-      for (let k = 0; k < words.length; k++) {
+      const ord = orderOf(words);
+      const so = segsOf(words).segOf;
+      for (let r = 0; r < ord.length; r++) {
+        const k = ord[r];
         let t = norm(words[k][5]);
-        const next = words[k + 1];
+        const nk = ord[r + 1];
         let sep = ' ';
-        if (t.endsWith('-') && next && next[4] !== words[k][4] && t.length > 1) { t = t.slice(0, -1); sep = ''; }
+        if (t.endsWith('-') && nk !== undefined && so[nk] !== so[k] && t.length > 1) { t = t.slice(0, -1); sep = ''; }
         for (let c = 0; c < t.length; c++) map.push(k);
         text += t;
         if (sep) { text += sep; map.push(k); }
@@ -1151,6 +1293,12 @@ function setTool(t) {
   renderToolOptions();
   hideEraserCursor();
 }
+// kleine Strich-Vorschau je Stifttyp
+const PEN_ICONS = {
+  fountain: '<svg viewBox="0 0 28 14" class="pk"><path d="M2 10 C8 2, 12 2, 14 7 S 22 12, 26 4" stroke-width="2.2"/></svg>',
+  ball: '<svg viewBox="0 0 28 14" class="pk"><path d="M2 10 C8 2, 12 2, 14 7 S 22 12, 26 4" stroke-width="1.4"/></svg>',
+  brush: '<svg viewBox="0 0 28 14" class="pk"><path d="M2 11 C8 2, 12 2, 14 7 S 22 12, 26 3" stroke-width="3.6"/></svg>',
+};
 function updateToolDots() {
   const map = { pen: cfg.pen.color, marker: cfg.marker.color, text: cfg.text.color };
   document.querySelectorAll('#tools button').forEach((b) => {
@@ -1208,6 +1356,17 @@ function renderToolOptions() {
   if (t === 'pen' || t === 'marker' || t === 'text') {
     const c = cfg[t];
     swatchRow(host, c.favs, c.color, pickColor);
+    sep();
+  }
+  if (t === 'pen') {
+    const seg = el('div', 'segmented small', host);
+    for (const [k, label] of Object.entries(PEN_KINDS)) {
+      const b = el('button', cfg.pen.kind === k ? 'active' : '', seg);
+      b.innerHTML = PEN_ICONS[k];
+      el('span', '', b).textContent = label;
+      b.title = label;
+      b.onclick = () => { cfg.pen.kind = k; saveCfg(); renderToolOptions(); };
+    }
     sep();
   }
   if (t === 'pen' || t === 'marker') {
@@ -1373,9 +1532,9 @@ function openTemplatePicker(anchor, onPick, title) {
   });
 }
 
-function openPageMenu(anchor) {
+function openPageMenu(anchor, page) {
   const d = D; if (!d || !d.pdf) return;
-  const cur = d.current;
+  const cur = page ?? d.current;
   openPopover(anchor, (p) => {
     const item = (icon, label, fn, cls = '') => {
       const b = el('button', 'menu-item ' + cls, p);
@@ -1593,7 +1752,7 @@ function onDown(e) {
     }
     const pr = e.pointerType === 'pen';
     g.obj = tool === 'pen'
-      ? { id: uid(), t: 'ink', color: cfg.pen.color, w: cfg.pen.w, pr, pts: [[p.x, p.y, pr ? e.pressure || 0.5 : 0.5]] }
+      ? { id: uid(), t: 'ink', k: cfg.pen.kind, color: cfg.pen.color, w: cfg.pen.w, pr, pts: [[p.x, p.y, pr ? e.pressure || 0.5 : 0.5]] }
       : { id: uid(), t: 'mk', color: cfg.marker.color, w: cfg.marker.w, pts: [[p.x, p.y]] };
     g.screen = [[p.sx, p.sy]];
     armHold(g, p);
@@ -1669,7 +1828,7 @@ function onMove(e) {
     if (g.snap) {
       const p = pdfPoint(g.i, e);
       const pos = posAt(g.snap.words, p.x, p.y, Infinity);
-      if (pos && cmpPos(pos, g.snap.b) !== 0) { g.snap.b = pos; g.snap.moved = true; drawLive(); }
+      if (pos && cmpPos(pos, g.snap.b, g.snap.words) !== 0) { g.snap.b = pos; g.snap.moved = true; drawLive(); }
       return;
     }
     for (const ce of events.length ? events : [e]) {
@@ -1719,7 +1878,7 @@ function onUp(e) {
     let obj;
     if (g.snap) {
       let { a, b } = g.snap;
-      if (cmpPos(a, b) === 0) { a = { k: a.k, c: 0 }; b = { k: a.k, c: charsOf(g.snap.words[a.k]) }; } // Antippen = ganzes Wort
+      if (cmpPos(a, b, g.snap.words) === 0) { a = { k: a.k, c: 0 }; b = { k: a.k, c: charsOf(g.snap.words[a.k]) }; } // Antippen = ganzes Wort
       obj = { id: uid(), t: 'hl', color: cfg.marker.color, rects: rectsForRange(g.snap.words, a, b) };
       if (!obj.rects.length) obj = null;
     } else {
@@ -1803,7 +1962,7 @@ function drawLive() {
   const ctx = prepCanvas(pe.cLive, pe);
   if (g.snap) {
     let { a, b } = g.snap;
-    if (cmpPos(a, b) === 0) { a = { k: a.k, c: 0 }; b = { k: a.k, c: charsOf(g.snap.words[a.k]) }; }
+    if (cmpPos(a, b, g.snap.words) === 0) { a = { k: a.k, c: 0 }; b = { k: a.k, c: charsOf(g.snap.words[a.k]) }; }
     paintHl(ctx, { color: cfg.marker.color, rects: rectsForRange(g.snap.words, a, b) });
   } else if (g.obj.t === 'ink') paintInk(ctx, { ...g.obj });
   else paintMk(ctx, g.obj);
@@ -1906,6 +2065,21 @@ document.querySelectorAll('#tools button').forEach((b) => (b.onclick = () => set
 $('btnUndo').onclick = undo;
 $('btnRedo').onclick = redo;
 $('btnPage').onclick = (e) => openPageMenu(e.currentTarget);
+const pointAnchor = (x, y) => ({ getBoundingClientRect: () => new DOMRect(x, y, 0, 0) });
+// Rechtsklick auf eine Seite → Seitenmenü (drehen, einfügen, löschen)
+viewer.addEventListener('contextmenu', (e) => {
+  if (G.gesture || G.editing) return;
+  const i = pageFromEvent(e);
+  if (i == null) return;
+  e.preventDefault();
+  openPageMenu(pointAnchor(e.clientX, e.clientY), i);
+});
+$('thumbs').addEventListener('contextmenu', (e) => {
+  const t = e.target.closest('.thumb');
+  if (!t || !D) return;
+  e.preventDefault();
+  openPageMenu(pointAnchor(e.clientX, e.clientY), +t.dataset.i);
+});
 $('btnSearch').onclick = () => ($('searchBar').hidden ? openSearch() : closeSearch());
 $('btnTheme').onclick = (e) => openThemePicker(e.currentTarget);
 $('btnThemeHome').onclick = (e) => openThemePicker(e.currentTarget);

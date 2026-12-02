@@ -3,20 +3,23 @@ import { getStroke } from '../vendor/perfect-freehand.mjs';
 
 const outlineCache = new WeakMap();
 
+// Stifttypen wie bei GoodNotes: Füller (druckabhängig), Kugelschreiber (gleichmäßig), Pinsel (stark variierend, spitz auslaufend)
+export const PEN_KINDS = { fountain: 'Füller', ball: 'Kugelschreiber', brush: 'Pinsel' };
 export function inkOutline(a) {
   let o = outlineCache.get(a);
   if (o) return o;
-  const pressure = !!a.pr;
-  o = getStroke(a.pts, {
-    size: a.w * (pressure ? 1.6 : 1),
-    thinning: pressure ? 0.6 : 0,
-    smoothing: 0.5,
-    streamline: 0.25,
-    simulatePressure: false,
-    last: true,
-    start: { cap: true },
-    end: { cap: true },
-  });
+  const kind = a.k || (a.pr ? 'fountain' : 'ball');
+  const w = a.w;
+  let opts;
+  if (kind === 'ball') {
+    opts = { size: w, thinning: 0, smoothing: 0.5, streamline: 0.25, simulatePressure: false };
+  } else if (kind === 'brush') {
+    opts = { size: w * 3, thinning: a.pr ? 0.8 : 0.55, smoothing: 0.7, streamline: 0.35, simulatePressure: !a.pr,
+      start: { taper: w * 8, cap: true }, end: { taper: w * 12, cap: true } };
+  } else {
+    opts = { size: w * 1.6, thinning: a.pr ? 0.6 : 0.45, smoothing: 0.55, streamline: 0.28, simulatePressure: !a.pr && !!a.k };
+  }
+  o = getStroke(a.pts, { start: { cap: true }, end: { cap: true }, ...opts, last: true });
   outlineCache.set(a, o);
   return o;
 }
