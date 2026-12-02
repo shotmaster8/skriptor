@@ -2228,7 +2228,22 @@ window.addEventListener('beforeunload', (e) => {
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') docs.forEach((d) => saveNow(d)); });
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-  navigator.serviceWorker.register('sw.js').catch((e) => console.warn('SW', e));
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
+    reg.update().catch(() => {});
+    setInterval(() => reg.update().catch(() => {}), 30 * 60 * 1000);
+  }).catch((e) => console.warn('SW', e));
+  // Neue Version installiert → neu laden, sobald nichts Ungespeichertes offen ist
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) return;
+    const reloadWhenSafe = async () => {
+      const busy = docs.some((d) => d.pdf && d.version !== d.savedVersion && d.handle && !d.readOnly);
+      if (busy || G.gesture || G.editing) { await Promise.all(docs.map((d) => saveNow(d))); setTimeout(reloadWhenSafe, 1500); return; }
+      location.reload();
+    };
+    toast('Neue Version von Skriptor wird geladen…', 2000);
+    setTimeout(reloadWhenSafe, 800);
+  });
 }
 
 // Tabs vom letzten Mal wiederherstellen
