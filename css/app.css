@@ -410,3 +410,5 @@ kbd { font-family: var(--font); font-size: 11.5px; background: var(--fill); bord
   .segmented button { width: 38px; }
   .zoom-val { min-width: 44px; }
 }
+
+.segmented.small button.pk-btn { padding: 0 7px; }

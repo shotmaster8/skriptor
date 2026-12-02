@@ -893,87 +893,110 @@ function wordsOf(i, d = D) { return d.ocr[i] && d.ocr[i].words && d.ocr[i].words
 function segsOf(words) {
   let S = segCache.get(words);
   if (S) return S;
-  // 1. Ausrichtung & Leserichtung je Originalzeile
+  const n = words.length;
+  // 1. Schreibrichtung der Seite (Mehrheit der Originalzeilen)
   const lines = new Map();
   for (const w of words) {
     const l = lines.get(w[4]);
-    if (!l) lines.set(w[4], { r: [w[0], w[1], w[2], w[3]], first: w, last: w });
-    else { const r = l.r; r[0] = Math.min(r[0], w[0]); r[1] = Math.min(r[1], w[1]); r[2] = Math.max(r[2], w[2]); r[3] = Math.max(r[3], w[3]); l.last = w; }
+    if (!l) lines.set(w[4], { r: [w[0], w[1], w[2], w[3]], first: w, last: w, n: 1 });
+    else { const r = l.r; r[0] = Math.min(r[0], w[0]); r[1] = Math.min(r[1], w[1]); r[2] = Math.max(r[2], w[2]); r[3] = Math.max(r[3], w[3]); l.last = w; l.n++; }
   }
+  let hv = 0, sv = 0;
   for (const l of lines.values()) {
-    const r = l.r;
-    l.horiz = r[2] - r[0] >= r[3] - r[1];
-    l.sign = 1;
-    if (l.first !== l.last) {
-      const a = l.horiz ? (l.first[0] + l.first[2]) / 2 : (l.first[1] + l.first[3]) / 2;
-      const b = l.horiz ? (l.last[0] + l.last[2]) / 2 : (l.last[1] + l.last[3]) / 2;
-      l.sign = b >= a ? 1 : -1;
-    }
+    if (l.n < 2) continue;
+    const hz = l.r[2] - l.r[0] >= l.r[3] - l.r[1];
+    hv += hz ? l.n : -l.n;
+    const a = hz ? (l.first[0] + l.first[2]) / 2 : (l.first[1] + l.first[3]) / 2;
+    const b = hz ? (l.last[0] + l.last[2]) / 2 : (l.last[1] + l.last[3]) / 2;
+    sv += (b >= a ? 1 : -1) * l.n;
   }
-  // 2. Segmente
-  const segOf = new Int32Array(words.length);
-  const segs = [];
-  let cur = null;
-  for (let k = 0; k < words.length; k++) {
+  const horiz = hv >= 0, sign = sv >= 0 ? 1 : -1;
+  // Koordinaten in Lese-Richtung (a: entlang, c: nach unten)
+  const A = new Float64Array(n * 2), C = new Float64Array(n * 2), H = new Float64Array(n);
+  for (let k = 0; k < n; k++) {
     const w = words[k];
-    const L = lines.get(w[4]);
-    const h = L.horiz ? w[3] - w[1] : w[2] - w[0];
-    const cc = L.horiz ? (w[1] + w[3]) / 2 : (w[0] + w[2]) / 2;
-    if (cur && cur.line === w[4]) {
-      const p = words[k - 1];
-      const gap = L.horiz ? (L.sign > 0 ? w[0] - p[2] : p[0] - w[2]) : (L.sign > 0 ? w[1] - p[3] : p[1] - w[3]);
-      const href = cur.hSum / cur.words.length;
-      const pc = L.horiz ? (p[1] + p[3]) / 2 : (p[0] + p[2]) / 2;
-      if (gap > 2.2 * href || gap < -1.2 * href || Math.abs(cc - pc) > 0.75 * Math.max(href, h)) cur = null;
-    } else cur = null;
-    if (!cur) { cur = { line: w[4], horiz: L.horiz, sign: L.sign, words: [], hSum: 0 }; segs.push(cur); }
-    segOf[k] = segs.length - 1;
-    cur.words.push(k);
-    cur.hSum += h;
+    let a0, a1, c0, c1;
+    if (horiz) { a0 = sign * w[0]; a1 = sign * w[2]; c0 = -sign * w[1]; c1 = -sign * w[3]; }
+    else { a0 = sign * w[1]; a1 = sign * w[3]; c0 = sign * w[0]; c1 = sign * w[2]; }
+    A[2 * k] = Math.min(a0, a1); A[2 * k + 1] = Math.max(a0, a1);
+    C[2 * k] = Math.min(c0, c1); C[2 * k + 1] = Math.max(c0, c1);
+    H[k] = C[2 * k + 1] - C[2 * k];
   }
-  // 3. Spalten erkennen und Lesereihenfolge pro Spalte aufbauen (nicht Zeile für Zeile über beide Seiten)
-  for (const g of segs) {
-    let lo = Infinity, hi = -Infinity, c = 0;
-    for (const k of g.words) {
-      const w = words[k];
-      lo = Math.min(lo, g.horiz ? w[0] : w[1]); hi = Math.max(hi, g.horiz ? w[2] : w[3]);
-      c += g.horiz ? (w[1] + w[3]) / 2 : (w[0] + w[2]) / 2;
+  const hs = Array.from(H).filter((h) => h > 0).sort((a, b) => a - b);
+  const medH = hs[hs.length >> 1] || 10;
+  // Störungen (Flecken/Striche am Rand ohne Buchstaben) ignorieren
+  const ok = (k) => {
+    const t = words[k][5];
+    if (/[\p{L}\p{N}]/u.test(t)) return H[k] > medH * 0.25;
+    return t.length >= 1 && H[k] < medH * 2 && A[2 * k + 1] - A[2 * k] < medH * 3 && /^[-–—.,;:!?"'„“‚‘()»«…/&§%+*=]+$/.test(t);
+  };
+  const idx = [];
+  for (let k = 0; k < n; k++) if (ok(k)) idx.push(k);
+  // 2. Spalten: senkrechter Leerstreifen (Bundsteg/Spaltenabstand), den (fast) kein Wort überdeckt
+  const gutters = [];
+  if (idx.length >= 20) {
+    let lo = Infinity, hi = -Infinity;
+    for (const k of idx) { lo = Math.min(lo, A[2 * k]); hi = Math.max(hi, A[2 * k + 1]); }
+    const bw = medH / 4, nb = Math.min(4000, Math.ceil((hi - lo) / bw) + 1);
+    const cov = new Int32Array(nb);
+    for (const k of idx) {
+      const b0 = Math.floor((A[2 * k] - lo) / bw), b1 = Math.floor((A[2 * k + 1] - lo) / bw);
+      for (let q = Math.max(0, b0); q <= Math.min(nb - 1, b1); q++) cov[q]++;
     }
-    g.lo = lo; g.hi = hi; g.cMid = c / g.words.length;
-  }
-  const parent = segs.map((_, i) => i);
-  const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
-  for (let a = 0; a < segs.length; a++) {
-    for (let b = a + 1; b < segs.length; b++) {
-      const A = segs[a], B = segs[b];
-      if (A.horiz !== B.horiz) continue;
-      const la = A.hi - A.lo, lb = B.hi - B.lo;
-      if (Math.max(la, lb) > 2.2 * Math.min(la, lb) && Math.min(la, lb) > 0) {
-        // sehr unterschiedliche Längen (z. B. Überschrift über beide Spalten) verbinden keine Spalten
-        if (Math.min(la, lb) < 0.35 * Math.max(la, lb)) continue;
+    const maxCross = Math.max(2, Math.floor(idx.length * 0.01));
+    let start = -1;
+    for (let q = 0; q <= nb; q++) {
+      const low = q < nb && cov[q] <= maxCross;
+      if (low && start < 0) start = q;
+      if (!low && start >= 0) {
+        const wdt = (q - start) * bw, mid = lo + ((start + q) / 2) * bw;
+        let left = 0, right = 0;
+        for (const k of idx) { if (A[2 * k + 1] < mid) left++; else if (A[2 * k] > mid) right++; }
+        if (wdt >= medH * 1.5 && left >= 10 && right >= 10) gutters.push(mid);
+        start = -1;
       }
-      const ov = Math.min(A.hi, B.hi) - Math.max(A.lo, B.lo);
-      if (ov > 0.3 * Math.min(la, lb)) parent[find(a)] = find(b);
     }
   }
-  const cols = new Map();
-  segs.forEach((g, i) => { const r = find(i); if (!cols.has(r)) cols.set(r, []); cols.get(r).push(g); });
-  const downKey = (g) => (g.horiz ? -g.sign * g.cMid : g.sign * g.cMid);
-  const colList = [...cols.values()].map((list) => {
-    list.sort((a, b) => downKey(a) - downKey(b));
-    const sg = list[0].sign;
-    const key = sg > 0 ? Math.min(...list.map((g) => g.lo)) : -Math.max(...list.map((g) => g.hi));
-    const top = Math.min(...list.map(downKey));
-    return { list, key, top };
+  const colAt = (a) => { let c = 0; for (const p of gutters) if (a > p) c++; return c; };
+  // 3. Zeilen-Segmente: Wörter derselben Spalte von links nach rechts verketten (folgt auch schiefen Zeilen)
+  idx.sort((p, q) => A[2 * p] - A[2 * q]);
+  const segs = [];
+  const segOf = new Int32Array(n).fill(-1);
+  for (const k of idx) {
+    const cc = (C[2 * k] + C[2 * k + 1]) / 2, h = Math.max(H[k], medH * 0.5);
+    const col = colAt((A[2 * k] + A[2 * k + 1]) / 2);
+    let best = null, bd = Infinity;
+    for (const g of segs) {
+      if (g.col !== col) continue;
+      const l = g.lastK;
+      const gap = A[2 * k] - A[2 * l + 1];
+      const lh = Math.max(H[l], medH * 0.5);
+      if (gap > 8 * medH || gap < -0.6 * Math.max(h, lh)) continue;
+      const dc = Math.abs(cc - (C[2 * l] + C[2 * l + 1]) / 2);
+      // bei großen Abständen strenger auf gleiche Höhe achten
+      const lim = (gap > 2.2 * medH ? 0.35 : 0.55) * Math.max(Math.min(h, lh), medH * 0.6);
+      if (dc > lim) continue;
+      if (dc < bd) { bd = dc; best = g; }
+    }
+    if (!best) { best = { horiz, sign, col, words: [], lastK: k, a0: A[2 * k], a1: A[2 * k + 1], cSum: 0 }; segs.push(best); }
+    best.words.push(k);
+    best.lastK = k;
+    best.a0 = Math.min(best.a0, A[2 * k]); best.a1 = Math.max(best.a1, A[2 * k + 1]);
+    best.cSum += cc;
+  }
+  segs.forEach((g, si) => { g.cMid = g.cSum / g.words.length; for (const k of g.words) segOf[k] = si; });
+  // 4. Lesereihenfolge: Spalte → Zeile (von oben) → Wort (von links)
+  const segOrder = segs.map((g, i) => i).sort((p, q) => {
+    const a = segs[p], b = segs[q];
+    if (a.col !== b.col) return a.col - b.col;
+    if (Math.abs(a.cMid - b.cMid) > medH * 0.5) return a.cMid - b.cMid;
+    return a.a0 - b.a0;
   });
-  // Spalten von links nach rechts; nahezu gleicher Anfang → die weiter oben zuerst
-  const span = Math.max(1, ...segs.map((g) => g.hi)) - Math.min(...segs.map((g) => g.lo));
-  colList.sort((a, b) => (Math.abs(a.key - b.key) < span * 0.04 ? a.top - b.top : a.key - b.key));
   const order = [];
-  for (const c of colList) for (const g of c.list) for (const k of g.words) order.push(k);
-  const rank = new Int32Array(words.length);
+  for (const si of segOrder) for (const k of segs[si].words) order.push(k);
+  const rank = new Int32Array(n).fill(-1);
   order.forEach((k, r) => (rank[k] = r));
-  S = { segOf, segs, band: new Map(), order, rank };
+  S = { segOf, segs, band: new Map(), order, rank, medH };
   segCache.set(words, S);
   return S;
 }
@@ -1031,6 +1054,7 @@ function posAt(words, x, y, tol) {
   const S = segsOf(words);
   let best = -1, bd = Infinity;
   for (let k = 0; k < words.length; k++) {
+    if (S.segOf[k] < 0) continue;
     const w = words[k];
     const seg = S.segs[S.segOf[k]];
     const b = bandOf(words, S, k);
@@ -1074,8 +1098,9 @@ function rectsForRange(words, A, B) {
     if (c1 === n && nk >= 0 && S.segOf[nk] === si) {
       const nw = words[nk];
       const nc = nk === e.k ? e.c : charsOf(nw);
-      if (nc > 0) {
-        const ns = alongPos(nw, seg, 0);
+      const ns = alongPos(nw, seg, 0);
+      const gapLen = seg.sign > 0 ? ns - hi : lo - ns;
+      if (nc > 0 && gapLen < S.medH * 5) {
         if (seg.sign > 0) hi = Math.max(hi, ns); else lo = Math.min(lo, ns);
       }
     }
@@ -1363,8 +1388,8 @@ function renderToolOptions() {
     for (const [k, label] of Object.entries(PEN_KINDS)) {
       const b = el('button', cfg.pen.kind === k ? 'active' : '', seg);
       b.innerHTML = PEN_ICONS[k];
-      el('span', '', b).textContent = label;
       b.title = label;
+      b.classList.add('pk-btn');
       b.onclick = () => { cfg.pen.kind = k; saveCfg(); renderToolOptions(); };
     }
     sep();
