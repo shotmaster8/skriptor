@@ -17,13 +17,13 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Offline-Cache erzeugen
         run: python3 tools/gen_sw.py .
       - name: Unnötiges entfernen
         run: rm -rf .git .github tools sw.template.js
       - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v4
         with:
           path: .
       - id: deployment
