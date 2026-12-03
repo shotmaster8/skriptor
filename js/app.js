@@ -3,6 +3,7 @@ import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 import { PdfFile, FONTS, TEMPLATES } from './pdfio.js';
 import { inkOutline, hit, bbox, erasePartial, translate, straightLine, uid, PEN_KINDS } from './ink.js';
 import { recognize } from './ocr.js';
+import { grayOf, findGutters } from './layout.js';
 import * as store from './store.js';
 
 const base = new URL('../', import.meta.url);
@@ -452,7 +453,7 @@ async function insertPage(d, at, template) {
   const shift = (m) => { const o = {}; for (const k in m) o[+k >= at ? +k + 1 : k] = m[k]; return o; };
   d.annots = shift(d.annots);
   d.ocr = shift(d.ocr);
-  d.ocr[at] = { src: 'ocr', rot: 0, words: [] };
+  d.ocr[at] = { src: 'ocr', v: OCR_VERSION, rot: 0, words: [] };
   d.rot.splice(at, 0, 0);
   await restructure(d, at);
   toast(`${TEMPLATES[template]}e Seite ${at + 1} eingefügt`);
@@ -638,12 +639,21 @@ function drawAnnots(i, d = D) {
     else if (a.t === 'ink') paintInk(ink, a);
   }
 }
+// Markierungsfläche als Punktliste, immer gleich herum (sonst entstehen beim gemeinsamen Füllen Löcher)
+function hlPoly(r) {
+  const p = r.length === 8 ? [[r[0], r[1]], [r[2], r[3]], [r[4], r[5]], [r[6], r[7]]] : [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]];
+  let area = 0;
+  for (let i = 0; i < 4; i++) { const a = p[i], b = p[(i + 1) % 4]; area += a[0] * b[1] - b[0] * a[1]; }
+  return area < 0 ? p.reverse() : p;
+}
 function paintHl(ctx, a) {
   ctx.fillStyle = a.color;
+  ctx.beginPath();
   for (const r of a.rects) {
-    if (r.length === 8) { ctx.beginPath(); ctx.moveTo(r[0], r[1]); ctx.lineTo(r[2], r[3]); ctx.lineTo(r[4], r[5]); ctx.lineTo(r[6], r[7]); ctx.closePath(); ctx.fill(); }
-    else ctx.fillRect(r[0], r[1], r[2] - r[0], r[3] - r[1]);
+    const p = hlPoly(r);
+    ctx.moveTo(p[0][0], p[0][1]); ctx.lineTo(p[1][0], p[1][1]); ctx.lineTo(p[2][0], p[2][1]); ctx.lineTo(p[3][0], p[3][1]); ctx.closePath();
   }
+  ctx.fill('nonzero');
 }
 function paintMk(ctx, a) {
   if (a.pts.length < 1) return;
@@ -898,7 +908,7 @@ function segsOf(words) {
   let S = segCache.get(words);
   if (S) return S;
   const n = words.length;
-  // 1. Schreibrichtung der Seite (Mehrheit der Originalzeilen)
+  // 1. Schreibrichtung der Seite (Mehrheit der erkannten Zeilen)
   const lines = new Map();
   for (const w of words) {
     const l = lines.get(w[4]);
@@ -915,7 +925,7 @@ function segsOf(words) {
     sv += (b >= a ? 1 : -1) * l.n;
   }
   const horiz = hv >= 0, sign = sv >= 0 ? 1 : -1;
-  // Koordinaten in Lese-Richtung (a: entlang, c: nach unten)
+  // Lese-Koordinaten: a = entlang der Zeile, c = nach unten
   const A = new Float64Array(n * 2), C = new Float64Array(n * 2), H = new Float64Array(n);
   for (let k = 0; k < n; k++) {
     const w = words[k];
@@ -926,159 +936,138 @@ function segsOf(words) {
     C[2 * k] = Math.min(c0, c1); C[2 * k + 1] = Math.max(c0, c1);
     H[k] = C[2 * k + 1] - C[2 * k];
   }
-  const hs = Array.from(H).filter((h) => h > 0).sort((a, b) => a - b);
-  const medH = hs[hs.length >> 1] || 10;
-  // Störungen (Flecken/Striche am Rand ohne Buchstaben) ignorieren
+  const med = (arr) => { if (!arr.length) return 0; const s = arr.slice().sort((x, y) => x - y); return s[s.length >> 1]; };
+  const medH = med(Array.from(H).filter((h) => h > 0)) || 10;
+  // Grundlinie & x-Höhe je Wort (aus der Pixelmessung, sonst geschätzt)
+  const BASE = new Float64Array(n), XH = new Float64Array(n);
+  for (let k = 0; k < n; k++) {
+    const w = words[k];
+    let bf = 0.79, xf = 0.33;
+    if (typeof w[7] === 'string' && w[7].length === 4) { bf = parseInt(w[7].substr(0, 2), 10) / 99; xf = parseInt(w[7].substr(2, 2), 10) / 99; }
+    BASE[k] = C[2 * k] + bf * H[k];
+    XH[k] = (bf - xf) * H[k];
+  }
+  // Störungen (Flecken/Striche ohne Buchstaben) ignorieren
   const ok = (k) => {
     const t = words[k][5];
     if (/[\p{L}\p{N}]/u.test(t)) return H[k] > medH * 0.25;
     return t.length >= 1 && H[k] < medH * 2 && A[2 * k + 1] - A[2 * k] < medH * 3 && /^[-–—.,;:!?"'„“‚‘()»«…/&§%+*=]+$/.test(t);
   };
-  const idx = [];
-  for (let k = 0; k < n; k++) if (ok(k)) idx.push(k);
-  // 2. Spalten: senkrechter Leerstreifen (Bundsteg/Spaltenabstand), den (fast) kein Wort überdeckt
-  const gutters = [];
-  if (idx.length >= 20) {
-    let lo = Infinity, hi = -Infinity;
-    for (const k of idx) { lo = Math.min(lo, A[2 * k]); hi = Math.max(hi, A[2 * k + 1]); }
-    const bw = medH / 4, nb = Math.min(4000, Math.ceil((hi - lo) / bw) + 1);
-    const cov = new Int32Array(nb);
-    for (const k of idx) {
-      const b0 = Math.floor((A[2 * k] - lo) / bw), b1 = Math.floor((A[2 * k + 1] - lo) / bw);
-      for (let q = Math.max(0, b0); q <= Math.min(nb - 1, b1); q++) cov[q]++;
-    }
-    const maxCross = Math.max(2, Math.floor(idx.length * 0.01));
-    let start = -1;
-    for (let q = 0; q <= nb; q++) {
-      const low = q < nb && cov[q] <= maxCross;
-      if (low && start < 0) start = q;
-      if (!low && start >= 0) {
-        const wdt = (q - start) * bw, mid = lo + ((start + q) / 2) * bw;
-        let left = 0, right = 0;
-        for (const k of idx) { if (A[2 * k + 1] < mid) left++; else if (A[2 * k] > mid) right++; }
-        if (wdt >= medH * 1.5 && left >= 10 && right >= 10) gutters.push(mid);
-        start = -1;
-      }
-    }
-  }
-  const colAt = (a) => { let c = 0; for (const p of gutters) if (a > p) c++; return c; };
-  // 3. Zeilen-Segmente: Wörter derselben Spalte von links nach rechts verketten (folgt auch schiefen Zeilen)
-  idx.sort((p, q) => A[2 * p] - A[2 * q]);
+  // 2. Zeilen = erkannte Zeilen in Erkennungsreihenfolge; nur bei großen Sprüngen zusätzlich trennen
   const segs = [];
   const segOf = new Int32Array(n).fill(-1);
-  for (const k of idx) {
-    const cc = (C[2 * k] + C[2 * k + 1]) / 2, h = Math.max(H[k], medH * 0.5);
-    const col = colAt((A[2 * k] + A[2 * k + 1]) / 2);
-    let best = null, bd = Infinity;
-    for (const g of segs) {
-      if (g.col !== col) continue;
-      const l = g.lastK;
-      const gap = A[2 * k] - A[2 * l + 1];
-      const lh = Math.max(H[l], medH * 0.5);
-      if (gap > 8 * medH || gap < -0.6 * Math.max(h, lh)) continue;
-      const dc = Math.abs(cc - (C[2 * l] + C[2 * l + 1]) / 2);
-      // bei großen Abständen strenger auf gleiche Höhe achten
-      const lim = (gap > 2.2 * medH ? 0.35 : 0.55) * Math.max(Math.min(h, lh), medH * 0.6);
-      if (dc > lim) continue;
-      if (dc < bd) { bd = dc; best = g; }
+  let cur = null, prevK = -1;
+  for (let k = 0; k < n; k++) {
+    if (!ok(k)) continue;
+    let split = !cur || words[k][4] !== cur.line;
+    if (!split) {
+      const gap = A[2 * k] - A[2 * prevK + 1];
+      const hRef = Math.max(medH, Math.min(H[k], H[prevK]));
+      if (gap > 7 * hRef || gap < -1.2 * hRef || Math.abs(BASE[k] - BASE[prevK]) > 0.9 * hRef) split = true;
     }
-    if (!best) { best = { horiz, sign, col, words: [], lastK: k, a0: A[2 * k], a1: A[2 * k + 1], cSum: 0 }; segs.push(best); }
-    best.words.push(k);
-    best.lastK = k;
-    best.a0 = Math.min(best.a0, A[2 * k]); best.a1 = Math.max(best.a1, A[2 * k + 1]);
-    best.cSum += cc;
+    if (split) { cur = { line: words[k][4], horiz, sign, words: [] }; segs.push(cur); }
+    cur.words.push(k);
+    prevK = k;
   }
-  // Einzelne, weit abstehende Zeichen am Zeilenanfang/-ende (Flecken, Striche wie „l“, „|“, „I“) entfernen
+  // einzelne, weit abstehende Zeichen am Zeilenrand (Striche, Flecken) entfernen
   const lone = (k) => [...words[k][5]].length === 1 && !/[0-9]/.test(words[k][5]);
   for (const g of segs) {
+    g.words.sort((p, q) => A[2 * p] - A[2 * q]);
     while (g.words.length > 1 && lone(g.words[g.words.length - 1]) && A[2 * g.words[g.words.length - 1]] - A[2 * g.words[g.words.length - 2] + 1] > 1.3 * medH) g.words.pop();
     while (g.words.length > 1 && lone(g.words[0]) && A[2 * g.words[1]] - A[2 * g.words[0] + 1] > 1.3 * medH) g.words.shift();
-    if (g.words.length === 1 && /^[Il|!i\[\]1]$/.test(words[g.words[0]][5])) g.words = [];
-    g.a0 = Math.min(...g.words.map((k) => A[2 * k])); g.a1 = Math.max(...g.words.map((k) => A[2 * k + 1]));
-    g.cSum = g.words.reduce((t, k) => t + (C[2 * k] + C[2 * k + 1]) / 2, 0);
+    if (g.words.length === 1 && /^[Il|!i[\]1]$/.test(words[g.words[0]][5])) g.words = [];
   }
   for (let i = segs.length - 1; i >= 0; i--) if (!segs[i].words.length) segs.splice(i, 1);
-  segs.forEach((g, si) => { g.cMid = g.cSum / g.words.length; for (const k of g.words) segOf[k] = si; });
-  // 4. Lesereihenfolge: Spalte → Zeile (von oben) → Wort (von links)
-  const segOrder = segs.map((g, i) => i).sort((p, q) => {
-    const a = segs[p], b = segs[q];
-    if (a.col !== b.col) return a.col - b.col;
-    if (Math.abs(a.cMid - b.cMid) > medH * 0.5) return a.cMid - b.cMid;
-    return a.a0 - b.a0;
-  });
-  const order = [];
-  for (const si of segOrder) for (const k of segs[si].words) order.push(k);
-  const rank = new Int32Array(n).fill(-1);
-  order.forEach((k, r) => (rank[k] = r));
-  // 5. Zeilengeometrie: Mittellinie (auch schief), robuste Höhe, Nachbarzeilen
-  const pct = (arr, p) => { const s = arr.slice().sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.max(0, Math.round((s.length - 1) * p)))]; };
+  // 3. Zeilengeometrie: geglättete Grundlinie (folgt schiefen und gewölbten Zeilen) + x-Höhe
   for (const g of segs) {
-    const ac = g.words.map((k) => (A[2 * k] + A[2 * k + 1]) / 2);
-    const cc = g.words.map((k) => (C[2 * k] + C[2 * k + 1]) / 2);
-    const hh = g.words.map((k) => H[k]);
-    const hMed = pct(hh, 0.5) || medH;
-    let use = g.words.map((_, i) => H[g.words[i]] < hMed * 1.6); // ausreißend hohe Kästen nicht mitrechnen
-    const fit = () => {
-      let n = 0, sa = 0, sc = 0, saa = 0, sac = 0;
-      for (let i = 0; i < ac.length; i++) if (use[i]) { n++; sa += ac[i]; sc += cc[i]; saa += ac[i] * ac[i]; sac += ac[i] * cc[i]; }
-      if (!n) return { a: pct(cc, 0.5), b: 0 };
-      const span = Math.max(...ac) - Math.min(...ac);
-      const den = n * saa - sa * sa;
-      if (n < 3 || span < medH * 4 || Math.abs(den) < 1e-9) return { a: sc / n, b: 0 };
-      const b = Math.max(-0.08, Math.min(0.08, (n * sac - sa * sc) / den));
-      return { a: (sc - b * sa) / n, b };
-    };
-    let f = fit();
-    use = use.map((u, i) => u && Math.abs(cc[i] - (f.a + f.b * ac[i])) < hMed * 0.45);
-    if (use.some(Boolean)) f = fit();
-    g.fa = f.a; g.fb = f.b;
-    const ups = [], downs = [];
-    g.words.forEach((k, i) => { if (!use[i]) return; const m = f.a + f.b * ac[i]; ups.push(m - C[2 * k]); downs.push(C[2 * k + 1] - m); });
-    // obere/untere Ausdehnung: knapp über dem Median (Ober-/Unterlängen zählen, Ausreißer nicht)
-    g.up = Math.max(pct(ups.length ? ups : [hMed / 2], 0.7), medH * 0.35);
-    g.down = Math.max(pct(downs.length ? downs : [hMed / 2], 0.7), medH * 0.3);
+    const ws = g.words;
+    g.a0 = A[2 * ws[0]]; g.a1 = A[2 * ws[ws.length - 1] + 1];
+    for (const k of ws) { g.a0 = Math.min(g.a0, A[2 * k]); g.a1 = Math.max(g.a1, A[2 * k + 1]); }
+    const xs = ws.map((k) => XH[k]).filter((v) => v > medH * 0.2);
+    g.xh = med(xs) || medH * 0.45;
+    const pa = ws.map((k) => (A[2 * k] + A[2 * k + 1]) / 2);
+    const pbRaw = ws.map((k) => BASE[k]);
+    const pb = pa.map((a, i) => {
+      // lokale, robuste Gerade durch die Nachbarwörter
+      const from = Math.max(0, i - 4), to = Math.min(pa.length - 1, i + 4);
+      let idx = [];
+      for (let j = from; j <= to; j++) idx.push(j);
+      const fit = (ids) => {
+        if (ids.length < 3) return { m: med(ids.map((j) => pbRaw[j])), s: 0, a: a };
+        let sa = 0, sb = 0, saa = 0, sab = 0;
+        for (const j of ids) { sa += pa[j]; sb += pbRaw[j]; saa += pa[j] * pa[j]; sab += pa[j] * pbRaw[j]; }
+        const nn = ids.length, den = nn * saa - sa * sa;
+        const s = Math.abs(den) < 1e-9 ? 0 : Math.max(-0.12, Math.min(0.12, (nn * sab - sa * sb) / den));
+        return { m: (sb - s * sa) / nn + s * a, s, a };
+      };
+      let f = fit(idx);
+      const resid = (j) => Math.abs(pbRaw[j] - (f.m + f.s * (pa[j] - a)));
+      const keep = idx.filter((j) => resid(j) < g.xh * 0.35);
+      if (keep.length >= 2 && keep.length < idx.length) f = fit(keep);
+      return f.m;
+    });
+    g.pa = pa; g.pb = pb;
   }
-  const center = (g, a) => g.fa + g.fb * a;
+  const baseAt = (g, a) => {
+    const pa = g.pa, pb = g.pb, m = pa.length;
+    if (m === 1) return pb[0];
+    if (a <= pa[0]) { const s = Math.max(-0.12, Math.min(0.12, (pb[1] - pb[0]) / Math.max(1e-6, pa[1] - pa[0]))); return pb[0] + s * (a - pa[0]); }
+    if (a >= pa[m - 1]) { const s = Math.max(-0.12, Math.min(0.12, (pb[m - 1] - pb[m - 2]) / Math.max(1e-6, pa[m - 1] - pa[m - 2]))); return pb[m - 1] + s * (a - pa[m - 1]); }
+    let lo = 0, hi = m - 1;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (pa[mid] <= a) lo = mid; else hi = mid; }
+    const t = (a - pa[lo]) / Math.max(1e-6, pa[hi] - pa[lo]);
+    return pb[lo] + (pb[hi] - pb[lo]) * t;
+  };
+  // 4. Nachbarzeilen (darüber/darunter) für die Begrenzung
   for (const g of segs) {
     g.above = null; g.below = null;
     let bu = Infinity, bd = Infinity;
     for (const o of segs) {
-      if (o === g || o.col !== g.col) continue;
+      if (o === g) continue;
       const ov = Math.min(g.a1, o.a1) - Math.max(g.a0, o.a0);
-      if (ov <= 0.15 * Math.min(g.a1 - g.a0, o.a1 - o.a0)) continue;
+      if (ov <= 0.1 * Math.min(g.a1 - g.a0, o.a1 - o.a0)) continue;
       const am = (Math.max(g.a0, o.a0) + Math.min(g.a1, o.a1)) / 2;
-      const dc = center(o, am) - center(g, am);
-      if (dc < -medH * 0.3 && -dc < bu) { bu = -dc; g.above = o; }
-      if (dc > medH * 0.3 && dc < bd) { bd = dc; g.below = o; }
+      const dc = baseAt(o, am) - baseAt(g, am);
+      if (dc < -g.xh * 0.8 && -dc < bu) { bu = -dc; g.above = o; }
+      if (dc > g.xh * 0.8 && dc < bd) { bd = dc; g.below = o; }
     }
   }
-  S = { segOf, segs, band: new Map(), order, rank, medH, A, C, horiz, sign };
+  // 5. Lesereihenfolge = Reihenfolge der Erkennung (pro Seite/Spalte getrennt erkannt)
+  segs.forEach((g, si) => { for (const k of g.words) segOf[k] = si; });
+  const order = [];
+  for (const g of segs) for (const k of g.words) order.push(k);
+  const rank = new Int32Array(n).fill(-1);
+  order.forEach((k, r) => (rank[k] = r));
+  S = { segOf, segs, band: new Map(), order, rank, medH, A, C, horiz, sign, baseAt };
   segCache.set(words, S);
   return S;
 }
-// Zeilenband (quer zur Schreibrichtung) am Wort k: folgt der Zeile, etwas Luft,
-// aber nie über die Mitte zur Nachbarzeile hinaus.
+// Markierungsband (quer, Lese-Koordinaten) einer Zeile an Stelle a:
+// von knapp über den Großbuchstaben bis knapp unter die Unterlängen – aber nie in die Nachbarzeile.
+const UP = 1.62, DOWN = 0.52;
+function bandAt(S, g, a) {
+  const b = S.baseAt(g, a);
+  let top = b - UP * g.xh, bot = b + DOWN * g.xh;
+  if (g.above) {
+    const o = g.above, oBot = S.baseAt(o, a) + DOWN * o.xh;
+    if (oBot > top) top = (top + oBot) / 2;
+  }
+  if (g.below) {
+    const o = g.below, oTop = S.baseAt(o, a) - UP * o.xh;
+    if (oTop < bot) bot = (bot + oTop) / 2;
+  }
+  return [top, bot];
+}
+function toPage(S, a, c) {
+  return S.horiz ? [S.sign * a, -S.sign * c] : [S.sign * c, S.sign * a];
+}
+// Band am Wort k in Seitenkoordinaten (für Trefferprüfung)
 function bandOf(words, S, k) {
   let b = S.band.get(k);
   if (b) return b;
   const g = S.segs[S.segOf[k]];
-  const a = (S.A[2 * k] + S.A[2 * k + 1]) / 2;
-  const c = g.fa + g.fb * a;
-  let top = c - g.up, bot = c + g.down;
-  const pad = (g.up + g.down) * 0.1;
-  let lo = top - pad, hi = bot + pad;
-  if (g.above) {
-    const o = g.above, oc = o.fa + o.fb * a, oBot = oc + o.down;
-    const limit = oBot <= top ? (oBot + top) / 2 : (oc + c) / 2; // Lücke halbieren, sonst Mitte zwischen den Zeilen
-    lo = Math.max(lo, Math.min(limit, top + (c - top) * 0.35));
-  }
-  if (g.below) {
-    const o = g.below, oc = o.fa + o.fb * a, oTop = oc - o.up;
-    const limit = oTop >= bot ? (oTop + bot) / 2 : (oc + c) / 2;
-    hi = Math.min(hi, Math.max(limit, bot - (bot - c) * 0.35));
-  }
-  // zurück in Seitenkoordinaten
-  const r = S.horiz ? [-S.sign * hi, -S.sign * lo] : [S.sign * lo, S.sign * hi];
+  const [t, u] = bandAt(S, g, (S.A[2 * k] + S.A[2 * k + 1]) / 2);
+  const r = S.horiz ? [-S.sign * u, -S.sign * t] : [S.sign * t, S.sign * u];
   b = [Math.min(r[0], r[1]), Math.max(r[0], r[1])];
   S.band.set(k, b);
   return b;
@@ -1093,13 +1082,8 @@ function boundaryFrac(w, c) {
   const n = charsOf(w);
   if (c <= 0) return 0;
   if (c >= n) return 1;
-  if (w[6] && w[6].length === (n - 1) * 2) return parseInt(w[6].substr((c - 1) * 2, 2), 10) / 100;
+  if (typeof w[6] === 'string' && w[6].length === (n - 1) * 2) return parseInt(w[6].substr((c - 1) * 2, 2), 10) / 100;
   return c / n;
-}
-// Lage entlang der Schreibrichtung für Bruchteil f eines Wortes
-function alongPos(w, seg, f) {
-  const a0 = seg.horiz ? w[0] : w[1], a1 = seg.horiz ? w[2] : w[3];
-  return seg.sign > 0 ? a0 + (a1 - a0) * f : a1 - (a1 - a0) * f;
 }
 // Position (Wort + Zeichengrenze) am Punkt
 function posAt(words, x, y, tol) {
@@ -1108,18 +1092,16 @@ function posAt(words, x, y, tol) {
   for (let k = 0; k < words.length; k++) {
     if (S.segOf[k] < 0) continue;
     const w = words[k];
-    const seg = S.segs[S.segOf[k]];
     const b = bandOf(words, S, k);
-    const r = seg.horiz ? [w[0], b[0], w[2], b[1]] : [b[0], w[1], b[1], w[3]];
+    const r = S.horiz ? [w[0], b[0], w[2], b[1]] : [b[0], w[1], b[1], w[3]];
     const dd = rectDist(r, x, y);
     if (dd < bd) { bd = dd; best = k; }
   }
   if (bd > tol) return null;
-  const w = words[best], seg = S.segs[S.segOf[best]];
-  const a0 = seg.horiz ? w[0] : w[1], a1 = seg.horiz ? w[2] : w[3];
-  let f = ((seg.horiz ? x : y) - a0) / Math.max(1e-6, a1 - a0);
-  if (seg.sign < 0) f = 1 - f;
-  f = Math.max(0, Math.min(1, f));
+  const w = words[best];
+  const pa = S.horiz ? S.sign * x : S.sign * y;
+  const A0 = S.A[2 * best], A1 = S.A[2 * best + 1];
+  const f = Math.max(0, Math.min(1, (pa - A0) / Math.max(1e-6, A1 - A0)));
   const n = charsOf(w);
   let c = 0, cd = Infinity;
   for (let j = 0; j <= n; j++) { const dj = Math.abs(boundaryFrac(w, j) - f); if (dj < cd) { cd = dj; c = j; } }
@@ -1130,29 +1112,7 @@ function cmpPos(a, b, words) {
   const R = segsOf(words).rank;
   return R[a.k] - R[b.k];
 }
-// Band (quer) einer Zeile an der Stelle a (Lese-Koordinaten), begrenzt durch die Nachbarzeilen
-function bandAt(g, a) {
-  const c = g.fa + g.fb * a;
-  const top = c - g.up, bot = c + g.down;
-  const pad = (g.up + g.down) * 0.1;
-  let lo = top - pad, hi = bot + pad;
-  if (g.above) {
-    const o = g.above, oc = o.fa + o.fb * a, oBot = oc + o.down;
-    const limit = oBot <= top ? (oBot + top) / 2 : (oc + c) / 2;
-    lo = Math.max(lo, Math.min(limit, top + (c - top) * 0.35));
-  }
-  if (g.below) {
-    const o = g.below, oc = o.fa + o.fb * a, oTop = oc - o.up;
-    const limit = oTop >= bot ? (oTop + bot) / 2 : (oc + c) / 2;
-    hi = Math.min(hi, Math.max(limit, bot - (bot - c) * 0.35));
-  }
-  return [lo, hi];
-}
-// Lese-Koordinaten (a entlang, c quer) → Seitenkoordinaten
-function toPage(S, a, c) {
-  return S.horiz ? [S.sign * a, -S.sign * c] : [S.sign * c, S.sign * a];
-}
-// Markierungsflächen von Position A bis B: je Zeile ein Rechteck – oder bei schiefen Zeilen ein exakt schräges Viereck
+// Markierungsflächen von A bis B: je Zeile eine Folge kleiner Vierecke entlang der (evtl. gewölbten) Grundlinie
 function rectsForRange(words, A, B) {
   const S = segsOf(words);
   const [s, e] = cmpPos(A, B, words) <= 0 ? [A, B] : [B, A];
@@ -1169,20 +1129,33 @@ function rectsForRange(words, A, B) {
     const si = S.segOf[k];
     const A0 = S.A[2 * k], A1 = S.A[2 * k + 1];
     const lo = A0 + (A1 - A0) * boundaryFrac(w, c0), hi = A0 + (A1 - A0) * boundaryFrac(w, c1);
-    if (cur && cur.si === si && lo - cur.hi < S.medH * 5 && cur.full) { cur.hi = Math.max(cur.hi, hi); cur.full = c1 === n; continue; }
-    cur = { si, lo, hi, full: c1 === n };
+    if (cur && cur.si === si && cur.full && lo - cur.hi < S.medH * 5) { cur.hi = Math.max(cur.hi, hi); cur.mids.push((A0 + A1) / 2); cur.full = c1 === n; continue; }
+    cur = { si, lo, hi, full: c1 === n, mids: [(A0 + A1) / 2] };
     runs.push(cur);
   }
   const out = [];
   for (const run of runs) {
     if (run.hi - run.lo <= 0) continue;
     const g = S.segs[run.si];
-    const [l0, h0] = bandAt(g, run.lo), [l1, h1] = bandAt(g, run.hi);
-    const pts = [toPage(S, run.lo, l0), toPage(S, run.hi, l1), toPage(S, run.hi, h1), toPage(S, run.lo, h0)];
-    if (Math.abs(l0 - l1) < 0.15 && Math.abs(h0 - h1) < 0.15) {
-      const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
-      out.push([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]);
-    } else out.push(pts.flat());
+    const xs = [run.lo, ...run.mids.filter((m) => m > run.lo + 0.5 && m < run.hi - 0.5), run.hi];
+    const bands = xs.map((a) => bandAt(S, g, a));
+    // überflüssige Stützstellen weglassen (gerade Abschnitte → ein Viereck)
+    const keep = [0];
+    for (let i = 1; i < xs.length - 1; i++) {
+      const j = keep[keep.length - 1], k2 = i + 1;
+      const t = (xs[i] - xs[j]) / Math.max(1e-6, xs[k2] - xs[j]);
+      const ok = [0, 1].every((q) => Math.abs(bands[i][q] - (bands[j][q] + (bands[k2][q] - bands[j][q]) * t)) < 0.12);
+      if (!ok) keep.push(i);
+    }
+    keep.push(xs.length - 1);
+    for (let q = 0; q < keep.length - 1; q++) {
+      const i = keep[q], j = keep[q + 1];
+      const pts = [toPage(S, xs[i], bands[i][0]), toPage(S, xs[j], bands[j][0]), toPage(S, xs[j], bands[j][1]), toPage(S, xs[i], bands[i][1])];
+      if (Math.abs(bands[i][0] - bands[j][0]) < 0.06 && Math.abs(bands[i][1] - bands[j][1]) < 0.06) {
+        const px = pts.map((p) => p[0]), py = pts.map((p) => p[1]);
+        out.push([Math.min(...px), Math.min(...py), Math.max(...px), Math.max(...py)]);
+      } else out.push(pts.flat());
+    }
   }
   return out;
 }
@@ -1221,7 +1194,7 @@ async function nativeWords(d, i) {
         [ox + dx * s1 + ux * 0.85, oy + dy * s1 + uy * 0.85],
       ];
       const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
-      words.push([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys), line, m[0]]);
+      words.push([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys), line, m[0], null, '7932']);
       chars += m[0].length;
     }
   }
@@ -1229,10 +1202,12 @@ async function nativeWords(d, i) {
 }
 
 // ---------- Texterkennung im Hintergrund ----------
+const OCR_VERSION = 2;
+const needsOcr = (o) => !o || (o.src === 'ocr' && (o.v || 1) < OCR_VERSION && o.words && o.words.length > 0);
 function nextOcrPage(d) {
   const n = d.pages.length;
   for (let k = 0; k < n; k++) {
-    for (const i of [d.current + k, d.current - k]) if (i >= 0 && i < n && !d.ocr[i]) return i;
+    for (const i of [d.current + k, d.current - k]) if (i >= 0 && i < n && needsOcr(d.ocr[i])) return i;
   }
   return -1;
 }
@@ -1249,10 +1224,10 @@ async function startOcr(d) {
         if (d.closed || d.pdf !== pdf) continue;
         if (nat.chars > 40) d.ocr[i] = { src: 'native', words: nat.words };
         else {
-          if (D === d) { $('ocrPill').hidden = false; $('ocrText').textContent = `Texterkennung · ${Object.keys(d.ocr).length} von ${d.pages.length} Seiten`; }
-          const words = await ocrPage(d, i);
+          if (D === d) { $('ocrPill').hidden = false; $('ocrText').textContent = `Texterkennung · ${d.pages.filter((_, j) => !needsOcr(d.ocr[j])).length} von ${d.pages.length} Seiten`; }
+          const res = await ocrPage(d, i);
           if (d.closed || d.pdf !== pdf) continue;
-          d.ocr[i] = { src: 'ocr', rot: d.rot[i], words };
+          d.ocr[i] = { src: 'ocr', v: OCR_VERSION, rot: d.rot[i], words: res.words };
           if (!d.readOnly) { d.version++; clearTimeout(d.saveTimer); d.saveTimer = setTimeout(() => saveNow(d), 6000); }
         }
         if (d.search.q) runSearch(d.search.q, true, d);
@@ -1279,9 +1254,16 @@ async function ocrPage(d, i) {
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
   await p.render({ canvas: c, viewport: vp }).promise;
-  const words = await recognize(c, (x, y) => vp.convertToPdfPoint(x, y));
+  // Doppelseiten/Spalten getrennt erkennen, damit Zeilen nie über die Buchmitte laufen
+  const img = grayOf(c);
+  const gutters = findGutters(img);
+  const rects = [];
+  let x = 0;
+  for (const [g0, g1] of gutters) { rects.push({ left: x, top: 0, width: Math.max(1, g0 - x), height: c.height }); x = g1; }
+  if (gutters.length) rects.push({ left: x, top: 0, width: c.width - x, height: c.height });
+  const words = await recognize(c, (px, py) => vp.convertToPdfPoint(px, py), { rects, img });
   c.width = 0; c.height = 0;
-  return words;
+  return { words, split: gutters.length };
 }
 
 // ---------- Suche ----------

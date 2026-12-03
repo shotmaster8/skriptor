@@ -216,9 +216,13 @@ function safeHex(font, text) {
 function annotOps(a) {
   switch (a.t) {
     case 'hl': {
-      const rs = a.rects.map((q) => (q.length === 8
-        ? `${n(q[0])} ${n(q[1])} m ${n(q[2])} ${n(q[3])} l ${n(q[4])} ${n(q[5])} l ${n(q[6])} ${n(q[7])} l h`
-        : `${n(q[0])} ${n(q[1])} ${n(q[2] - q[0])} ${n(q[3] - q[1])} re`)).join(' ');
+      const rs = a.rects.map((r) => {
+        let p = r.length === 8 ? [[r[0], r[1]], [r[2], r[3]], [r[4], r[5]], [r[6], r[7]]] : [[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]];
+        let area = 0;
+        for (let i = 0; i < 4; i++) area += p[i][0] * p[(i + 1) % 4][1] - p[(i + 1) % 4][0] * p[i][1];
+        if (area < 0) p = p.reverse();
+        return `${n(p[0][0])} ${n(p[0][1])} m ${n(p[1][0])} ${n(p[1][1])} l ${n(p[2][0])} ${n(p[2][1])} l ${n(p[3][0])} ${n(p[3][1])} l h`;
+      }).join(' ');
       return `q /${GS_NAME} gs ${rgb(a.color)} rg ${rs} f Q`;
     }
     case 'mk': {
