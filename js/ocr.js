@@ -1,0 +1,82 @@
+// Texterkennung (offline) mit tesseract.js, eine Seite nach der anderen im Hintergrund.
+import Tesseract from '../vendor/tess/tesseract.esm.min.js';
+const { createWorker } = Tesseract;
+import { wordBand } from './layout.js';
+
+const base = new URL('../', import.meta.url);
+let workerPromise = null;
+
+function getWorker() {
+  if (!workerPromise) {
+    workerPromise = createWorker(['deu', 'eng'], 1, {
+      workerPath: new URL('vendor/tess/worker.min.js', base).href,
+      corePath: new URL('vendor/tess/core', base).href,
+      langPath: new URL('vendor/tess/lang', base).href,
+      gzip: true,
+      cacheMethod: 'none',
+      workerBlobURL: false,
+    }).catch((e) => { workerPromise = null; throw e; });
+  }
+  return workerPromise;
+}
+
+// canvas: gerenderte Seite; toPdf(x,y) wandelt Bildpixel in PDF-Koordinaten.
+// opts.rects: Bildbereiche, die getrennt erkannt werden (z. B. linke/rechte Buchseite)
+// opts.img: Pixelanalyse (layout.grayOf) für Grundlinie/x-Höhe je Wort
+// Ergebnis: Wörter als [x0,y0,x1,y1,zeile,text,zeichengrenzen|null,band|null] in PDF-Koordinaten, in Lesereihenfolge.
+export async function recognize(canvas, toPdf, opts = {}) {
+  const worker = await getWorker();
+  const rects = opts.rects && opts.rects.length ? opts.rects : [null];
+  const words = [];
+  let line = 0;
+  for (const rect of rects) {
+    const { data } = await worker.recognize(canvas, rect ? { rectangle: rect } : {}, { blocks: true, text: false });
+    for (const b of data.blocks || []) {
+      for (const p of b.paragraphs || []) {
+        for (const l of p.lines || []) {
+          let any = false;
+          for (const w of l.words || []) {
+            const t = (w.text || '').trim();
+            if (!t || w.confidence < 25) continue;
+            const bb = w.bbox;
+            const a = toPdf(bb.x0, bb.y0);
+            const c = toPdf(bb.x1, bb.y1);
+            const entry = [
+              Math.min(a[0], c[0]), Math.min(a[1], c[1]), Math.max(a[0], c[0]), Math.max(a[1], c[1]),
+              line, t, null, null,
+            ];
+            // Zeichengrenzen (buchstabengenaues Markieren), kompakt als 2-stellige Prozentwerte
+            const sy = w.symbols || [];
+            const chars = [...t];
+            const Wd = bb.x1 - bb.x0;
+            if (chars.length > 1 && sy.length === chars.length && Wd > 0) {
+              let s = '';
+              for (let j = 0; j < sy.length - 1; j++) {
+                const m = (sy[j].bbox.x1 + sy[j + 1].bbox.x0) / 2;
+                s += String(Math.max(0, Math.min(99, Math.round(((m - bb.x0) / Wd) * 100)))).padStart(2, '0');
+              }
+              entry[6] = s;
+            }
+            // Grundlinie & Mittellänge aus den Pixeln: "BBXX" (Anteile der Wortbox-Höhe, von oben)
+            if (opts.img) {
+              const band = wordBand(opts.img, bb);
+              if (band) entry[7] = String(Math.min(99, Math.round(band.bf * 99))).padStart(2, '0') + String(Math.min(99, Math.round(band.xf * 99))).padStart(2, '0');
+            }
+            words.push(entry);
+            any = true;
+          }
+          if (any) line++;
+        }
+      }
+    }
+  }
+  return words;
+}
+
+export async function terminate() {
+  if (workerPromise) {
+    const w = await workerPromise.catch(() => null);
+    workerPromise = null;
+    if (w) await w.terminate();
+  }
+}
