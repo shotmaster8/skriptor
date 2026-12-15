@@ -405,10 +405,38 @@ kbd { font-family: var(--font); font-size: 11.5px; background: var(--fill); bord
 
 .toast { position: fixed; bottom: 72px; left: 50%; transform: translateX(-50%); background: rgba(30,30,32,.92); color: #fff; padding: 10px 18px; border-radius: 14px; font-size: 13px; z-index: 60; box-shadow: var(--shadow); max-width: 80%; text-align: center; backdrop-filter: blur(10px); }
 
+/* Schmale Fenster (z. B. zwei Fenster nebeneinander) */
+.viewer.tool-text .page .tbox, .viewer.tool-select .page .tbox { cursor: move; }
+@media (max-width: 1100px) {
+  .doc-title { max-width: 160px; }
+  .tool-options { gap: 8px; padding: 6px 10px; }
+  .swatch { width: 22px; height: 22px; }
+  input[type=range] { width: 72px; }
+}
 @media (max-width: 900px) {
   .doc-title { display: none; }
-  .segmented button { width: 38px; }
-  .zoom-val { min-width: 44px; }
+  .toolbar { grid-template-columns: auto 1fr auto; padding: 0 6px; }
+  .tb-center { justify-self: center; }
+  .segmented.tools button { width: 36px; }
+  .tb-sep, #btnTheme { display: none; }
+  .zoom-val { min-width: 42px; }
+  .tool-options { top: 62px; flex-wrap: nowrap; overflow-x: auto; max-width: calc(100% - 16px); justify-content: flex-start; scrollbar-width: none; }
+  .tool-options::-webkit-scrollbar { display: none; }
+  .tool-options > * { flex: none; }
+  .search-bar { left: 8px; right: 8px; }
+  .search-bar input { width: auto; flex: 1; min-width: 60px; }
+  .pages { padding-left: 16px; padding-right: 16px; }
+  .sidebar { width: 132px; }
+  .thumb-box { width: 84px; }
+  .tab { min-width: 70px; padding-left: 10px; }
+}
+@media (max-width: 680px) {
+  .zoom, #btnRedo { display: none; }
+  .segmented.tools button { width: 32px; }
+  .icon-btn { width: 30px; }
+  .tab-close { opacity: 1; }
+  .home-inner { padding: 30px 18px 60px; }
+  .opt-label { display: none; }
 }
 
 .segmented.small button.pk-btn { padding: 0 7px; }

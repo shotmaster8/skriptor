@@ -82,6 +82,27 @@ export function findGutters(img) {
   return out;
 }
 
+// Ist die Box eher Rauschen (Bundschatten, Rasterflecken) als ein Wort?
+// Echte Wörter haben 10–45 % dunkle Pixel; Schatten und Raster deutlich mehr.
+export function isNoise(img, b, gutters) {
+  const cx = (b.x0 + b.x1) / 2;
+  for (const [g0, g1] of gutters || []) if (cx > g0 - 4 && cx < g1 + 4) return true;
+  const band = wordBand(img, b);
+  if (band && band.ratio > 0.58) return true;
+  // Umgebung prüfen: Text hat über/unter sich hellen Zeilenabstand, Raster- und Schattenflächen nicht
+  const h = b.y1 - b.y0;
+  const r = inkRatio(img, b.x0, b.y0 - h, b.x1, b.y1 + h);
+  return r > 0.34;
+}
+function inkRatio(img, x0, y0, x1, y1) {
+  const { gray, W, H, thr } = img;
+  x0 = Math.max(0, Math.floor(x0)); x1 = Math.min(W - 1, Math.ceil(x1));
+  y0 = Math.max(0, Math.floor(y0)); y1 = Math.min(H - 1, Math.ceil(y1));
+  let n = 0, tot = 0;
+  for (let y = y0; y <= y1; y += 1) { const row = y * W; for (let x = x0; x <= x1; x += 1) { tot++; if (gray[row + x] < thr) n++; } }
+  return tot ? n / tot : 0;
+}
+
 // Grundlinie und Oberkante der Mittellänge eines Wortes (Bildkoordinaten, Box x0,y0,x1,y1).
 // Rückgabe als Anteile der Wortbox-Höhe (0..1) oder null.
 export function wordBand(img, b) {
@@ -100,10 +121,13 @@ export function wordBand(img, b) {
     if (n > max) max = n;
   }
   if (!max) return null;
+  let ink = 0;
+  for (let i = 0; i < h; i++) ink += P[i];
+  const ratio = ink / (h * (x1 - x0 + 1));
   const lim = max * 0.45;
   let top = -1, bot = -1;
   for (let i = 0; i < h; i++) if (P[i] >= lim) { top = i; break; }
   for (let i = h - 1; i >= 0; i--) if (P[i] >= lim) { bot = i; break; }
   if (top < 0 || bot <= top) return null;
-  return { xf: top / h, bf: (bot + 1) / h };
+  return { xf: top / h, bf: (bot + 1) / h, ratio };
 }

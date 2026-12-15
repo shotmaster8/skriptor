@@ -1222,12 +1222,27 @@ async function startOcr(d) {
       try {
         const nat = await nativeWords(d, i);
         if (d.closed || d.pdf !== pdf) continue;
-        if (nat.chars > 40) d.ocr[i] = { src: 'native', words: nat.words };
+        // Eingescannte Seiten haben oft eine ungenaue Textebene vom Scanner → immer selbst erkennen
+        const scan = nat.chars <= 40 || (await isScanned(d, i));
+        if (d.closed || d.pdf !== pdf) continue;
+        if (!scan) d.ocr[i] = { src: 'native', words: nat.words };
         else {
           if (D === d) { $('ocrPill').hidden = false; $('ocrText').textContent = `Texterkennung · ${d.pages.filter((_, j) => !needsOcr(d.ocr[j])).length} von ${d.pages.length} Seiten`; }
-          const res = await ocrPage(d, i);
+          let res = await ocrPage(d, i, d.rot[i]);
+          let rot = d.rot[i];
+          // Liegt die Seite quer oder auf dem Kopf? Dann andere Ausrichtungen probieren.
+          if (res.words.score < Math.max(12, res.words.length * 0.3)) {
+            for (const delta of [90, 270, 180]) {
+              if (d.closed || d.pdf !== pdf) break;
+              const r2 = (d.rot[i] + delta) % 360;
+              const alt = await ocrPage(d, i, r2);
+              if (alt.words.score > Math.max(12, res.words.score * 1.6)) { res = alt; rot = r2; }
+              if (rot !== d.rot[i] && res.words.score > 40) break;
+            }
+          }
           if (d.closed || d.pdf !== pdf) continue;
-          d.ocr[i] = { src: 'ocr', v: OCR_VERSION, rot: d.rot[i], words: res.words };
+          if (rot !== d.rot[i]) setPageRotation(d, i, rot, true);
+          d.ocr[i] = { src: 'ocr', v: OCR_VERSION, rot, words: res.words };
           if (!d.readOnly) { d.version++; clearTimeout(d.saveTimer); d.saveTimer = setTimeout(() => saveNow(d), 6000); }
         }
         if (d.search.q) runSearch(d.search.q, true, d);
@@ -1244,11 +1259,51 @@ async function startOcr(d) {
     if (D === d) $('ocrPill').hidden = true;
   }
 }
-async function ocrPage(d, i) {
+// Ist die Seite ein Scan (ein Bild über fast die ganze Seite)?
+const scanCache = new WeakMap();
+async function isScanned(d, i) {
+  const proxy = d.pages[i].proxy;
+  if (scanCache.has(proxy)) return scanCache.get(proxy);
+  let res = false;
+  try {
+    const ops = await proxy.getOperatorList();
+    const O = pdfjs.OPS;
+    const mul = (m, n) => [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3], m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+    let ctm = [1, 0, 0, 1, 0, 0];
+    const stack = [];
+    let maxArea = 0;
+    const imgOps = new Set([O.paintImageXObject, O.paintInlineImageXObject, O.paintImageMaskXObject, O.paintJpegXObject].filter((v) => v !== undefined));
+    for (let k = 0; k < ops.fnArray.length; k++) {
+      const fn = ops.fnArray[k], args = ops.argsArray[k];
+      if (fn === O.save) stack.push(ctm);
+      else if (fn === O.restore) ctm = stack.pop() || ctm;
+      else if (fn === O.transform) ctm = mul(ctm, args);
+      else if (fn === O.paintFormXObjectBegin) { stack.push(ctm); if (args && Array.isArray(args[0]) && args[0].length === 6) ctm = mul(ctm, args[0]); }
+      else if (fn === O.paintFormXObjectEnd) ctm = stack.pop() || ctm;
+      else if (imgOps.has(fn)) maxArea = Math.max(maxArea, Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]));
+    }
+    const v = proxy.view;
+    res = maxArea > 0.5 * Math.abs((v[2] - v[0]) * (v[3] - v[1]));
+  } catch (e) { console.warn('Scan-Prüfung', e); }
+  scanCache.set(proxy, res);
+  return res;
+}
+function setPageRotation(d, i, rot, auto) {
+  d.rot[i] = rot;
+  const box = d.thumbs.children[i]?.querySelector('.thumb-box');
+  if (box) { const vp = d.pages[i].proxy.getViewport({ scale: 1, rotation: rot }); box.style.aspectRatio = vp.width + ' / ' + vp.height; }
+  d.thumbState.delete(i);
+  if (D === d) { layout(d, true); redrawAll(d); }
+  if (auto) {
+    if (!d.readOnly) { d.version++; clearTimeout(d.saveTimer); d.saveTimer = setTimeout(() => saveNow(d), 4000); }
+    if (D === d) toast(`Seite ${i + 1} lag quer und wurde automatisch gedreht.`, 3000);
+  }
+}
+async function ocrPage(d, i, rotation = d.rot[i]) {
   const p = d.pages[i].proxy;
-  const v1 = p.getViewport({ scale: 1, rotation: d.rot[i] });
+  const v1 = p.getViewport({ scale: 1, rotation });
   const scale = Math.max(1.5, Math.min(4.5, 2600 / Math.max(v1.width, v1.height)));
-  const vp = p.getViewport({ scale, rotation: d.rot[i] });
+  const vp = p.getViewport({ scale, rotation });
   const c = document.createElement('canvas');
   c.width = Math.round(vp.width); c.height = Math.round(vp.height);
   const ctx = c.getContext('2d', { willReadFrequently: true });
@@ -1261,7 +1316,7 @@ async function ocrPage(d, i) {
   let x = 0;
   for (const [g0, g1] of gutters) { rects.push({ left: x, top: 0, width: Math.max(1, g0 - x), height: c.height }); x = g1; }
   if (gutters.length) rects.push({ left: x, top: 0, width: c.width - x, height: c.height });
-  const words = await recognize(c, (px, py) => vp.convertToPdfPoint(px, py), { rects, img });
+  const words = await recognize(c, (px, py) => vp.convertToPdfPoint(px, py), { rects, img, gutters });
   c.width = 0; c.height = 0;
   return { words, split: gutters.length };
 }
@@ -1419,6 +1474,7 @@ function fontControls(host, font, bold, onFont, onBold) {
 }
 
 function renderToolOptions() {
+  const d = D;
   const host = $('toolOptions');
   host.innerHTML = '';
   updateToolDots();
@@ -1502,6 +1558,10 @@ function renderToolOptions() {
       if (texts.length === objs.length) {
         sep();
         fontControls(host, texts[0].font || 'sans', !!texts[0].bold, (f) => restyleSelection({ font: f }), (b) => restyleSelection({ bold: b }));
+      }
+      if (objs.length === 1 && objs[0].t === 'tx') {
+        const ed = el('button', 'btn sm', host); ed.textContent = 'Text bearbeiten';
+        ed.onclick = () => { const a = objs[0]; const si = d.sel.i; d.sel = null; renderOverlay(si); startEdit(si, a, false); };
       }
       sep();
       const del = el('button', 'icon-btn sm', host);
@@ -1837,8 +1897,15 @@ function onDown(e) {
     e.preventDefault();
     const sc = d.pe[i].vp.scale;
     const hitTx = [...annotsOf(i)].reverse().find((a) => a.t === 'tx' && hit(a, p.x, p.y, 3 / sc));
-    if (hitTx) startEdit(i, hitTx, false);
-    else {
+    if (hitTx) {
+      viewer.setPointerCapture(e.pointerId);
+      g.tool = 'select';
+      g.textTap = hitTx;
+      d.sel = { i, ids: new Set([hitTx.id]) };
+      g.move = { orig: annotsOf(i).slice() };
+      renderOverlay(i);
+      return;
+    } else {
       const c = cfg.text;
       const a = { id: uid(), t: 'tx', x: p.x, y: p.y, rot: d.rot[i], size: c.size, color: c.color, font: c.font, bold: c.bold, text: '' };
       const th = (a.rot * Math.PI) / 180;
@@ -1966,6 +2033,13 @@ function onUp(e) {
   } else if (g.tool === 'eraser') {
     if (g.changed) { pushUndo(g.before); changed(d); }
   } else if (g.tool === 'select') {
+    if (g.textTap && !g.changed) {
+      d.sel = null; renderOverlay(i);
+      const cur = annotsOf(i).find((a) => a.id === g.textTap.id);
+      if (cur) startEdit(i, cur, false);
+      return;
+    }
+    if (g.textTap) d.sel = null;
     if (g.move && g.changed) { pushUndo(g.before); changed(d); }
     if (g.marquee) {
       const m = g.marquee;
@@ -2321,4 +2395,4 @@ showHome();
 setTimeout(restoreTabs, 50);
 
 // Für Tests
-window.__skriptor = { get D() { return D; }, docs, openBytes, setTool, runSearch, saveNow, cfg, insertPage, deletePage, newNotebook, activate, closeTab, PdfFile };
+window.__skriptor = { segsOf, rectsForRange, posAt, wordsOf, ocrPage, isScanned, get D() { return D; }, docs, openBytes, setTool, runSearch, saveNow, cfg, insertPage, deletePage, newNotebook, activate, closeTab, PdfFile };

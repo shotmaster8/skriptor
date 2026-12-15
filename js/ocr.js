@@ -1,7 +1,7 @@
 // Texterkennung (offline) mit tesseract.js, eine Seite nach der anderen im Hintergrund.
 import Tesseract from '../vendor/tess/tesseract.esm.min.js';
 const { createWorker } = Tesseract;
-import { wordBand } from './layout.js';
+import { wordBand, isNoise } from './layout.js';
 
 const base = new URL('../', import.meta.url);
 let workerPromise = null;
@@ -28,7 +28,7 @@ export async function recognize(canvas, toPdf, opts = {}) {
   const worker = await getWorker();
   const rects = opts.rects && opts.rects.length ? opts.rects : [null];
   const words = [];
-  let line = 0;
+  let line = 0, score = 0;
   for (const rect of rects) {
     const { data } = await worker.recognize(canvas, rect ? { rectangle: rect } : {}, { blocks: true, text: false });
     for (const b of data.blocks || []) {
@@ -38,7 +38,9 @@ export async function recognize(canvas, toPdf, opts = {}) {
           for (const w of l.words || []) {
             const t = (w.text || '').trim();
             if (!t || w.confidence < 25) continue;
+            if (w.confidence >= 70 && /\p{L}{3,}/u.test(t)) score++;
             const bb = w.bbox;
+            if (opts.img && isNoise(opts.img, bb, opts.gutters)) continue;
             const a = toPdf(bb.x0, bb.y0);
             const c = toPdf(bb.x1, bb.y1);
             const entry = [
@@ -70,6 +72,7 @@ export async function recognize(canvas, toPdf, opts = {}) {
       }
     }
   }
+  words.score = score; // Anzahl sicher erkannter Wörter (für die Ausrichtungsprüfung)
   return words;
 }
 
