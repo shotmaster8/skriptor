@@ -88,7 +88,7 @@ export function isNoise(img, b, gutters) {
   const cx = (b.x0 + b.x1) / 2;
   for (const [g0, g1] of gutters || []) if (cx > g0 - 4 && cx < g1 + 4) return true;
   const band = wordBand(img, b);
-  if (band && band.ratio > 0.58) return true;
+  if (band && band.ratio > 0.72) return true;
   // Umgebung prüfen: Text hat über/unter sich hellen Zeilenabstand, Raster- und Schattenflächen nicht
   const h = b.y1 - b.y0;
   const r = inkRatio(img, b.x0, b.y0 - h, b.x1, b.y1 + h);
@@ -130,4 +130,27 @@ export function wordBand(img, b) {
   for (let i = h - 1; i >= 0; i--) if (P[i] >= lim) { bot = i; break; }
   if (top < 0 || bot <= top) return null;
   return { xf: top / h, bf: (bot + 1) / h, ratio };
+}
+
+// Hochgestellte Zeichen (z. B. Fußnotenzahl) direkt rechts neben einem Wort finden.
+// Gibt die erweiterte Box zurück oder null.
+export function superscriptRight(img, b) {
+  const { gray, W, H, thr } = img;
+  const h = b.y1 - b.y0;
+  if (h < 6) return null;
+  const upTop = Math.max(0, Math.floor(b.y0 - 0.4 * h)), upBot = Math.floor(b.y0 + 0.5 * h);
+  const loTop = Math.ceil(b.y0 + 0.62 * h), loBot = Math.min(H - 1, Math.floor(b.y1));
+  const xEnd = Math.min(W - 1, Math.ceil(b.x1 + 1.1 * h));
+  let last = -1, top = Infinity, gap = 0, started = false;
+  for (let x = Math.ceil(b.x1) + 1; x <= xEnd; x++) {
+    let up = 0, lo = 0, t = Infinity;
+    for (let y = upTop; y <= upBot; y++) if (gray[y * W + x] < thr) { up++; if (y < t) t = y; }
+    for (let y = loTop; y <= loBot; y++) if (gray[y * W + x] < thr) lo++;
+    if (lo > 0) break; // normales Zeichen (reicht bis zur Grundlinie) → keine Hochzahl
+    if (up > 0) { started = true; last = x; gap = 0; top = Math.min(top, t); }
+    else if (started) { if (++gap > 0.15 * h) break; }
+    else if (x - b.x1 > 0.35 * h) return null; // zu weit weg
+  }
+  if (last < 0 || last - b.x1 < 0.08 * h) return null;
+  return { x0: b.x0, y0: Math.min(b.y0, top), x1: last + 1, y1: b.y1 };
 }

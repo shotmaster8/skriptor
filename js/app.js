@@ -1007,6 +1007,14 @@ function segsOf(words) {
       return f.m;
     });
     g.pa = pa; g.pb = pb;
+    // Höhe direkt an den Wörtern dieser Zeile messen (passt sich an Fußnoten, Überschriften usw. an)
+    const pct = (arr, q) => { const t = arr.filter((v) => v > 0).sort((x, y) => x - y); return t.length ? t[Math.min(t.length - 1, Math.floor(t.length * q))] : 0; };
+    const ups = ws.map((k, j) => pb[j] - C[2 * k]);
+    const downs = ws.map((k, j) => C[2 * k + 1] - pb[j]);
+    g.up = Math.max(pct(ups, 0.6), g.xh * 1.15) * 1.06;
+    g.down = Math.max(pct(downs, 0.75), g.xh * 0.3) * 1.08;
+    // Ausreißer (z. B. Wortkasten über zwei Zeilen) begrenzen
+    g.up = Math.min(g.up, g.xh * 2.1); g.down = Math.min(g.down, g.xh * 0.9);
   }
   const baseAt = (g, a) => {
     const pa = g.pa, pb = g.pb, m = pa.length;
@@ -1044,17 +1052,16 @@ function segsOf(words) {
 }
 // Markierungsband (quer, Lese-Koordinaten) einer Zeile an Stelle a:
 // von knapp über den Großbuchstaben bis knapp unter die Unterlängen – aber nie in die Nachbarzeile.
-const UP = 1.62, DOWN = 0.52;
 function bandAt(S, g, a) {
   const b = S.baseAt(g, a);
-  let top = b - UP * g.xh, bot = b + DOWN * g.xh;
+  let top = b - g.up, bot = b + g.down;
   if (g.above) {
-    const o = g.above, oBot = S.baseAt(o, a) + DOWN * o.xh;
-    if (oBot > top) top = (top + oBot) / 2;
+    const o = g.above, oBot = S.baseAt(o, a) + o.down;
+    if (oBot > top) top = (top + oBot) / 2 + 0.3;
   }
   if (g.below) {
-    const o = g.below, oTop = S.baseAt(o, a) - UP * o.xh;
-    if (oTop < bot) bot = (bot + oTop) / 2;
+    const o = g.below, oTop = S.baseAt(o, a) - o.up;
+    if (oTop < bot) bot = (bot + oTop) / 2 - 0.3;
   }
   return [top, bot];
 }
@@ -1134,6 +1141,24 @@ function rectsForRange(words, A, B) {
     runs.push(cur);
   }
   const out = [];
+  // Hochzahlen (Fußnoten) abdecken: wo ein markiertes Wort über das Band hinausragt, nach oben ergänzen
+  for (let r = r0; r <= r1; r++) {
+    const k = S.order[r];
+    const g = S.segs[S.segOf[k]];
+    if (!g) continue;
+    const a0 = S.A[2 * k], a1 = S.A[2 * k + 1];
+    const w = words[k], n = charsOf(w);
+    const c0 = k === s.k ? s.c : 0, c1 = k === e.k ? e.c : n;
+    if (c1 < n || c1 <= c0) continue; // nur wenn das Wortende (dort sitzt die Hochzahl) mitmarkiert ist
+    const lo = a0 + (a1 - a0) * boundaryFrac(w, c0);
+    const bandTop = Math.min(bandAt(S, g, lo)[0], bandAt(S, g, a1)[0]);
+    let top = S.C[2 * k] - 0.6;
+    if (g.above) { const am = (lo + a1) / 2, oBot = S.baseAt(g.above, am) + g.above.down; top = Math.max(top, (oBot + bandTop) / 2); }
+    if (top < bandTop - 0.18 * (g.up + g.down)) {
+      const p1 = toPage(S, lo, top), p2 = toPage(S, a1 + 0.4, bandTop + 0.5);
+      out.push([Math.min(p1[0], p2[0]), Math.min(p1[1], p2[1]), Math.max(p1[0], p2[0]), Math.max(p1[1], p2[1])]);
+    }
+  }
   for (const run of runs) {
     if (run.hi - run.lo <= 0) continue;
     const g = S.segs[run.si];
@@ -1202,7 +1227,7 @@ async function nativeWords(d, i) {
 }
 
 // ---------- Texterkennung im Hintergrund ----------
-const OCR_VERSION = 2;
+const OCR_VERSION = 3;
 const needsOcr = (o) => !o || (o.src === 'ocr' && (o.v || 1) < OCR_VERSION && o.words && o.words.length > 0);
 function nextOcrPage(d) {
   const n = d.pages.length;

@@ -1,7 +1,7 @@
 // Texterkennung (offline) mit tesseract.js, eine Seite nach der anderen im Hintergrund.
 import Tesseract from '../vendor/tess/tesseract.esm.min.js';
 const { createWorker } = Tesseract;
-import { wordBand, isNoise } from './layout.js';
+import { wordBand, isNoise, superscriptRight } from './layout.js';
 
 const base = new URL('../', import.meta.url);
 // Mehrere Erkennungs-Worker parallel (je nach Prozessorkernen), damit lange Skripte schneller fertig sind
@@ -53,11 +53,24 @@ async function recognizeWith(worker, canvas, toPdf, opts) {
         for (const l of p.lines || []) {
           let any = false;
           for (const w of l.words || []) {
-            const t = (w.text || '').trim();
-            if (!t || w.confidence < 25) continue;
+            let t = (w.text || '').trim();
+            if (!t) continue;
+            if (w.confidence < 25) {
+              // Unsichere Wörter behalten, wenn sie klar ein Wort enthalten (oft stört nur eine Hochzahl wie „⁴⁷“ die Erkennung)
+              const clean = t.replace(/[^\p{L}\p{N}]+$/u, '');
+              if (!/\p{L}{4,}/u.test(clean)) continue;
+              t = clean;
+            }
             if (w.confidence >= 70 && /\p{L}{3,}/u.test(t)) score++;
-            const bb = w.bbox;
+            let bb = w.bbox;
             if (opts.img && isNoise(opts.img, bb, opts.gutters)) continue;
+            // Grundlinie & Mittellänge aus den Pixeln (absolut, vor einer evtl. Erweiterung)
+            const band0 = opts.img ? wordBand(opts.img, bb) : null;
+            const h0 = bb.y1 - bb.y0, base = band0 ? bb.y0 + band0.bf * h0 : null, xtop = band0 ? bb.y0 + band0.xf * h0 : null;
+            // Hochzahl (Fußnote) rechts am Wort mitnehmen
+            const W0 = bb.x1 - bb.x0;
+            const sup = opts.img ? superscriptRight(opts.img, bb) : null;
+            if (sup) bb = sup;
             const a = toPdf(bb.x0, bb.y0);
             const c = toPdf(bb.x1, bb.y1);
             const entry = [
@@ -75,11 +88,15 @@ async function recognizeWith(worker, canvas, toPdf, opts) {
                 s += String(Math.max(0, Math.min(99, Math.round(((m - bb.x0) / Wd) * 100)))).padStart(2, '0');
               }
               entry[6] = s;
+            } else if (sup && chars.length > 1 && W0 > 0) {
+              let s = '';
+              for (let j = 1; j < chars.length; j++) s += String(Math.min(99, Math.round((j / chars.length) * (W0 / Wd) * 100))).padStart(2, '0');
+              entry[6] = s;
             }
-            // Grundlinie & Mittellänge aus den Pixeln: "BBXX" (Anteile der Wortbox-Höhe, von oben)
-            if (opts.img) {
-              const band = wordBand(opts.img, bb);
-              if (band) entry[7] = String(Math.min(99, Math.round(band.bf * 99))).padStart(2, '0') + String(Math.min(99, Math.round(band.xf * 99))).padStart(2, '0');
+            if (band0) {
+              const h = bb.y1 - bb.y0;
+              const enc = (v) => String(Math.max(0, Math.min(99, Math.round(((v - bb.y0) / h) * 99)))).padStart(2, '0');
+              entry[7] = enc(base) + enc(xtop);
             }
             words.push(entry);
             any = true;
