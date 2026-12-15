@@ -2,7 +2,7 @@
 import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 import { PdfFile, FONTS, TEMPLATES } from './pdfio.js';
 import { inkOutline, hit, bbox, erasePartial, translate, straightLine, uid, PEN_KINDS } from './ink.js';
-import { recognize } from './ocr.js';
+import { recognize, POOL_SIZE } from './ocr.js';
 import { grayOf, findGutters } from './layout.js';
 import * as store from './store.js';
 
@@ -1207,17 +1207,37 @@ const needsOcr = (o) => !o || (o.src === 'ocr' && (o.v || 1) < OCR_VERSION && o.
 function nextOcrPage(d) {
   const n = d.pages.length;
   for (let k = 0; k < n; k++) {
-    for (const i of [d.current + k, d.current - k]) if (i >= 0 && i < n && needsOcr(d.ocr[i])) return i;
+    for (const i of [d.current + k, d.current - k]) if (i >= 0 && i < n && needsOcr(d.ocr[i]) && !(d.ocrBusy && d.ocrBusy.has(i))) return i;
   }
   return -1;
+}
+// Die Texterkennung weicht dir aus: während du zeichnest, markierst oder schreibst, pausiert sie kurz
+let lastInput = 0;
+['pointerdown', 'pointermove', 'keydown', 'wheel'].forEach((t) => window.addEventListener(t, (e) => { if (t !== 'pointermove' || e.buttons) lastInput = Date.now(); }, { passive: true, capture: true }));
+async function waitForQuiet() {
+  while (G.gesture || G.editing || Date.now() - lastInput < 600) await sleep(200);
 }
 async function startOcr(d) {
   if (d.ocrActive) return;
   d.ocrActive = true;
+  d.ocrBusy = new Set();
+  try {
+    await Promise.all(Array.from({ length: POOL_SIZE }, () => ocrLoop(d)));
+  } finally {
+    d.ocrActive = false;
+    if (D === d) $('ocrPill').hidden = true;
+  }
+}
+async function ocrLoop(d) {
+  let cur = -1;
   try {
     while (!d.closed) {
+      if (cur >= 0) d.ocrBusy.delete(cur);
+      await waitForQuiet();
       const i = nextOcrPage(d);
       if (i < 0) break;
+      d.ocrBusy.add(i);
+      cur = i;
       const pdf = d.pdf;
       try {
         const nat = await nativeWords(d, i);
@@ -1255,8 +1275,7 @@ async function startOcr(d) {
       await sleep(30);
     }
   } finally {
-    d.ocrActive = false;
-    if (D === d) $('ocrPill').hidden = true;
+    if (cur >= 0) d.ocrBusy.delete(cur);
   }
 }
 // Ist die Seite ein Scan (ein Bild über fast die ganze Seite)?

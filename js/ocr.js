@@ -4,20 +4,34 @@ const { createWorker } = Tesseract;
 import { wordBand, isNoise } from './layout.js';
 
 const base = new URL('../', import.meta.url);
-let workerPromise = null;
-
-function getWorker() {
-  if (!workerPromise) {
-    workerPromise = createWorker(['deu', 'eng'], 1, {
-      workerPath: new URL('vendor/tess/worker.min.js', base).href,
-      corePath: new URL('vendor/tess/core', base).href,
-      langPath: new URL('vendor/tess/lang', base).href,
-      gzip: true,
-      cacheMethod: 'none',
-      workerBlobURL: false,
-    }).catch((e) => { workerPromise = null; throw e; });
+// Mehrere Erkennungs-Worker parallel (je nach Prozessorkernen), damit lange Skripte schneller fertig sind
+export const POOL_SIZE = Math.max(1, Math.min(3, Math.floor((navigator.hardwareConcurrency || 2) / 2)));
+const pool = [];
+const waiting = [];
+function newWorker() {
+  return createWorker(['deu', 'eng'], 1, {
+    workerPath: new URL('vendor/tess/worker.min.js', base).href,
+    corePath: new URL('vendor/tess/core', base).href,
+    langPath: new URL('vendor/tess/lang', base).href,
+    gzip: true,
+    cacheMethod: 'none',
+    workerBlobURL: false,
+  });
+}
+async function acquire() {
+  for (const p of pool) if (!p.busy) { p.busy = true; return p; }
+  if (pool.length < POOL_SIZE) {
+    const p = { busy: true, w: newWorker() };
+    p.w.catch(() => { const k = pool.indexOf(p); if (k >= 0) pool.splice(k, 1); });
+    pool.push(p);
+    return p;
   }
-  return workerPromise;
+  return new Promise((res) => waiting.push(res));
+}
+function release(p) {
+  p.busy = false;
+  const next = waiting.shift();
+  if (next) { p.busy = true; next(p); }
 }
 
 // canvas: gerenderte Seite; toPdf(x,y) wandelt Bildpixel in PDF-Koordinaten.
@@ -25,7 +39,10 @@ function getWorker() {
 // opts.img: Pixelanalyse (layout.grayOf) für Grundlinie/x-Höhe je Wort
 // Ergebnis: Wörter als [x0,y0,x1,y1,zeile,text,zeichengrenzen|null,band|null] in PDF-Koordinaten, in Lesereihenfolge.
 export async function recognize(canvas, toPdf, opts = {}) {
-  const worker = await getWorker();
+  const slot = await acquire();
+  try { return await recognizeWith(await slot.w, canvas, toPdf, opts); } finally { release(slot); }
+}
+async function recognizeWith(worker, canvas, toPdf, opts) {
   const rects = opts.rects && opts.rects.length ? opts.rects : [null];
   const words = [];
   let line = 0, score = 0;
@@ -77,9 +94,5 @@ export async function recognize(canvas, toPdf, opts = {}) {
 }
 
 export async function terminate() {
-  if (workerPromise) {
-    const w = await workerPromise.catch(() => null);
-    workerPromise = null;
-    if (w) await w.terminate();
-  }
+  for (const p of pool.splice(0)) { const w = await p.w.catch(() => null); if (w) await w.terminate(); }
 }
