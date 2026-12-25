@@ -26,7 +26,10 @@ export function grayOf(canvas) {
     const between = wB * wF * (mB - mF) * (mB - mF);
     if (between > best) { best = between; thr = t; }
   }
-  return { gray, W, H, thr };
+  // Papierhelligkeit (für die Erkennung von Rasterflächen)
+  let acc = 0, bg = 255;
+  for (let t = 255; t >= 0; t--) { acc += hist[t]; if (acc >= total * 0.3) { bg = t; break; } }
+  return { gray, W, H, thr, bg };
 }
 
 // Senkrechte Lücken zwischen Seiten/Spalten. Gibt x-Bereiche [x0,x1] in Bildpixeln zurück.
@@ -89,10 +92,39 @@ export function isNoise(img, b, gutters) {
   for (const [g0, g1] of gutters || []) if (cx > g0 - 4 && cx < g1 + 4) return true;
   const band = wordBand(img, b);
   if (band && band.ratio > 0.72) return true;
+  // Raster/Körnung: kaum echte Tinte, aber viel Grau und zerrissene Flecken
+  const tx = texture(img, b.x0, b.y0, b.x1, b.y1);
+  if (tx.mid > 0.55 && tx.ink < 0.2) return true;
   // Umgebung prüfen: Text hat über/unter sich hellen Zeilenabstand, Raster- und Schattenflächen nicht
   const h = b.y1 - b.y0;
   const r = inkRatio(img, b.x0, b.y0 - h, b.x1, b.y1 + h);
   return r > 0.34;
+}
+// Anteil echter Tinte und Anteil „grauer“ Pixel (Raster, Körnung) in einem Bereich
+function texture(img, x0, y0, x1, y1) {
+  const { gray, W, H, thr } = img;
+  const bg = img.bg || 235, midHi = Math.max(thr + 5, bg - Math.max(8, 0.12 * (bg - thr)));
+  x0 = Math.max(0, Math.floor(x0)); x1 = Math.min(W - 1, Math.ceil(x1));
+  y0 = Math.max(0, Math.floor(y0)); y1 = Math.min(H - 1, Math.ceil(y1));
+  let ink = 0, mid = 0, tot = 0;
+  for (let y = y0; y <= y1; y++) { const row = y * W; for (let x = x0; x <= x1; x++) { const v = gray[row + x]; tot++; if (v < thr) ink++; else if (v < midHi) mid++; } }
+  return tot ? { ink: ink / tot, mid: mid / tot } : { ink: 0, mid: 0 };
+}
+// Rasterstreifen, die die Erkennung an ein Wort angehängt hat, links/rechts abschneiden
+export function trimNoise(img, b) {
+  const h = b.y1 - b.y0, step = Math.max(2, Math.round(h * 0.15)), win = Math.max(4, Math.round(h * 0.35));
+  const bad = (x) => { const t = texture(img, x, b.y0, x + win, b.y1); return t.mid > 0.45 && t.ink < 0.2; };
+  let x0 = b.x0, x1 = b.x1;
+  while (x1 - x0 > 2 * win && bad(x0)) x0 += step;
+  while (x1 - x0 > 2 * win && bad(x1 - win)) x1 -= step;
+  if (x0 === b.x0 && x1 === b.x1) return b;
+  // auf die erste/letzte Tintenspalte setzen
+  const { gray, W, thr } = img;
+  const col = (x) => { let n = 0; for (let y = Math.max(0, Math.floor(b.y0)); y <= Math.min(img.H - 1, Math.ceil(b.y1)); y++) if (gray[y * W + x] < thr) n++; return n; };
+  const need = Math.max(2, h * 0.08);
+  if (x0 !== b.x0) { let x = Math.floor(x0); while (x < x1 && col(x) < need) x++; x0 = x; }
+  if (x1 !== b.x1) { let x = Math.ceil(x1); while (x > x0 && col(x) < need) x--; x1 = x + 1; }
+  return { x0, y0: b.y0, x1, y1: b.y1 };
 }
 function inkRatio(img, x0, y0, x1, y1) {
   const { gray, W, H, thr } = img;
@@ -113,10 +145,13 @@ export function wordBand(img, b) {
   if (h < 4 || x1 - x0 < 2) return null;
   const P = new Float32Array(h);
   let max = 0;
+  const wd = x1 - x0 + 1;
   for (let y = y0; y <= y1; y++) {
-    let n = 0;
+    let n = 0, run = 0, best = 0;
     const row = y * W;
-    for (let x = x0; x <= x1; x++) if (gray[row + x] < thr) n++;
+    for (let x = x0; x <= x1; x++) if (gray[row + x] < thr) { n++; if (++run > best) best = run; } else run = 0;
+    // Unterstreichungen (Bleistift, Linien): lange durchgehende Tintenläufe gehören nicht zur Schrift
+    if (best > 0.45 * wd && wd > 3 * h * 0.3) n = Math.max(0, n - best);
     P[y - y0] = n;
     if (n > max) max = n;
   }
@@ -143,8 +178,11 @@ export function superscriptRight(img, b) {
   const xEnd = Math.min(W - 1, Math.ceil(b.x1 + 1.1 * h));
   let last = -1, top = Infinity, gap = 0, started = false;
   for (let x = Math.ceil(b.x1) + 1; x <= xEnd; x++) {
+    // Tinte muss im oberen Teil der Wortbox liegen (nicht nur darüber – das wären Unterlängen der Zeile darüber)
     let up = 0, lo = 0, t = Infinity;
-    for (let y = upTop; y <= upBot; y++) if (gray[y * W + x] < thr) { up++; if (y < t) t = y; }
+    const inTop = Math.ceil(b.y0 + 0.04 * h);
+    for (let y = inTop; y <= upBot; y++) if (gray[y * W + x] < thr) { up++; if (y < t) t = y; }
+    if (up) { let y = t - 1; while (y >= upTop && gray[y * W + x] < thr) y--; t = y + 1; }
     for (let y = loTop; y <= loBot; y++) if (gray[y * W + x] < thr) lo++;
     if (lo > 0) break; // normales Zeichen (reicht bis zur Grundlinie) → keine Hochzahl
     if (up > 0) { started = true; last = x; gap = 0; top = Math.min(top, t); }
@@ -153,4 +191,38 @@ export function superscriptRight(img, b) {
   }
   if (last < 0 || last - b.x1 < 0.08 * h) return null;
   return { x0: b.x0, y0: Math.min(b.y0, top), x1: last + 1, y1: b.y1 };
+}
+
+// Buchstaben, die die Erkennung am Wortrand verloren hat (z. B. neben Rasterflächen), wieder einschließen:
+// direkt anschließende Tinte im Mittellängen-Band gehört noch zum Wort, bis eine Wortlücke kommt.
+export function extendEdges(img, b, base, xtop, minX, maxX) {
+  const { gray, W, thr } = img;
+  const xh = base - xtop;
+  if (!(xh > 3)) return b;
+  const yA = Math.max(0, Math.floor(xtop + 0.15 * xh)), yB = Math.min(img.H - 1, Math.ceil(base - 0.15 * xh));
+  const bg = img.bg || 235, midHi = Math.max(thr + 5, bg - Math.max(8, 0.12 * (bg - thr)));
+  // 1 = Tinte, 0 = leer, -1 = Raster/Körnung (Grenze, nicht mehr Teil des Wortes)
+  const inkCol = (x) => {
+    let ink = 0, mid = 0, tr = 0, prev = false;
+    for (let y = yA; y <= yB; y++) { const v = gray[y * W + x], d = v < thr; if (d) ink++; else if (v < midHi) mid++; if (y > yA && d !== prev) tr++; prev = d; }
+    const n = yB - yA + 1;
+    return mid > 0.5 * n || tr > Math.max(6, 0.3 * n) ? -1 : ink > 0 ? 1 : 0;
+  };
+  const maxGap = Math.max(2, Math.round(0.28 * xh)), maxExt = 1.6 * xh;
+  const walk = (start, dir, limit) => {
+    let last = null, gap = 0;
+    for (let x = start; dir < 0 ? x >= limit : x <= limit; x += dir) {
+      if (Math.abs(x - start) > maxExt) return null; // zu lang → eher etwas anderes
+      const c = inkCol(x);
+      if (c < 0) break;
+      if (c) { last = x; gap = 0; } else if (++gap > maxGap) break;
+    }
+    return last;
+  };
+  let x0 = b.x0, x1 = b.x1;
+  const l = walk(Math.floor(b.x0) - 1, -1, Math.max(0, Math.ceil(minX)));
+  if (l !== null && b.x0 - l > 0.25 * xh) { const t = texture(img, l, yA, b.x0, yB); if (t.mid < 0.45 && t.ink > 0.12) x0 = l; }
+  const r = walk(Math.ceil(b.x1) + 1, 1, Math.min(W - 1, Math.floor(maxX)));
+  if (r !== null && r - b.x1 > 0.25 * xh) { const t = texture(img, b.x1, yA, r, yB); if (t.mid < 0.45 && t.ink > 0.12) x1 = r + 1; }
+  return x0 === b.x0 && x1 === b.x1 ? b : { x0, y0: b.y0, x1, y1: b.y1 };
 }

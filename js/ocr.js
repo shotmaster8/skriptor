@@ -1,7 +1,7 @@
 // Texterkennung (offline) mit tesseract.js, eine Seite nach der anderen im Hintergrund.
 import Tesseract from '../vendor/tess/tesseract.esm.min.js';
 const { createWorker } = Tesseract;
-import { wordBand, isNoise, superscriptRight } from './layout.js';
+import { wordBand, isNoise, superscriptRight, trimNoise, extendEdges } from './layout.js';
 
 const base = new URL('../', import.meta.url);
 // Mehrere Erkennungs-Worker parallel (je nach Prozessorkernen), damit lange Skripte schneller fertig sind
@@ -51,7 +51,7 @@ async function recognizeWith(worker, canvas, toPdf, opts) {
     for (const b of data.blocks || []) {
       for (const p of b.paragraphs || []) {
         for (const l of p.lines || []) {
-          let any = false;
+          let any = false, prevX1 = -1;
           for (const w of l.words || []) {
             let t = (w.text || '').trim();
             if (!t) continue;
@@ -63,10 +63,34 @@ async function recognizeWith(worker, canvas, toPdf, opts) {
             }
             if (w.confidence >= 70 && /\p{L}{3,}/u.test(t)) score++;
             let bb = w.bbox;
+            let sy = w.symbols || [];
+            if (opts.img) {
+              const tb = trimNoise(opts.img, bb);
+              if (tb !== bb) {
+                // Zeichen, die ganz im abgeschnittenen Raster liegen, verwerfen
+                if (sy.length === [...t].length) {
+                  const chars0 = [...t];
+                  const keep = sy.map((q, j) => /[\p{L}\p{N}]/u.test(chars0[j]) || (q.bbox.x1 > tb.x0 && q.bbox.x0 < tb.x1));
+                  const chars = [...t].filter((_, j) => keep[j]);
+                  if (!chars.length) continue;
+                  t = chars.join(''); sy = sy.filter((_, j) => keep[j]);
+                } else sy = [];
+                bb = tb;
+                if (!/[\p{L}\p{N}]/u.test(t)) continue;
+              }
+            }
             if (opts.img && isNoise(opts.img, bb, opts.gutters)) continue;
             // Grundlinie & Mittellänge aus den Pixeln (absolut, vor einer evtl. Erweiterung)
             const band0 = opts.img ? wordBand(opts.img, bb) : null;
             const h0 = bb.y1 - bb.y0, base = band0 ? bb.y0 + band0.bf * h0 : null, xtop = band0 ? bb.y0 + band0.xf * h0 : null;
+            if (band0 && base - xtop > 3) {
+              // Wortkasten auf die eigene Zeile begrenzen (Erkennung nimmt manchmal Hochzahlen/Unterlängen der Nachbarzeile mit)
+              const xh = base - xtop;
+              bb = { x0: bb.x0, y0: Math.max(bb.y0, xtop - 1.15 * xh), x1: bb.x1, y1: Math.min(bb.y1, base + 0.8 * xh) };
+              const nb = extendEdges(opts.img, bb, base, xtop, prevX1 + 1, bb.x1 + 3 * xh);
+              if (nb !== bb) { bb = nb; if (nb.x0 < w.bbox.x0) sy = []; }
+            }
+            prevX1 = bb.x1;
             // Hochzahl (Fußnote) rechts am Wort mitnehmen
             const W0 = bb.x1 - bb.x0;
             const sup = opts.img ? superscriptRight(opts.img, bb) : null;
@@ -78,7 +102,6 @@ async function recognizeWith(worker, canvas, toPdf, opts) {
               line, t, null, null,
             ];
             // Zeichengrenzen (buchstabengenaues Markieren), kompakt als 2-stellige Prozentwerte
-            const sy = w.symbols || [];
             const chars = [...t];
             const Wd = bb.x1 - bb.x0;
             if (chars.length > 1 && sy.length === chars.length && Wd > 0) {

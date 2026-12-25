@@ -1026,18 +1026,17 @@ function segsOf(words) {
     const t = (a - pa[lo]) / Math.max(1e-6, pa[hi] - pa[lo]);
     return pb[lo] + (pb[hi] - pb[lo]) * t;
   };
-  // 4. Nachbarzeilen (darüber/darunter) für die Begrenzung
+  // 4. Nachbarzeilen (darüber/darunter) für die Begrenzung – alle in Frage kommenden, gewählt wird je Stelle
   for (const g of segs) {
-    g.above = null; g.below = null;
-    let bu = Infinity, bd = Infinity;
+    g.ups = []; g.downs = [];
     for (const o of segs) {
       if (o === g) continue;
       const ov = Math.min(g.a1, o.a1) - Math.max(g.a0, o.a0);
-      if (ov <= 0.1 * Math.min(g.a1 - g.a0, o.a1 - o.a0)) continue;
+      if (ov <= 0) continue;
       const am = (Math.max(g.a0, o.a0) + Math.min(g.a1, o.a1)) / 2;
       const dc = baseAt(o, am) - baseAt(g, am);
-      if (dc < -g.xh * 0.8 && -dc < bu) { bu = -dc; g.above = o; }
-      if (dc > g.xh * 0.8 && dc < bd) { bd = dc; g.below = o; }
+      if (dc < -g.xh * 0.8 && dc > -g.xh * 8) g.ups.push(o);
+      if (dc > g.xh * 0.8 && dc < g.xh * 8) g.downs.push(o);
     }
   }
   // 5. Lesereihenfolge = Reihenfolge der Erkennung (pro Seite/Spalte getrennt erkannt)
@@ -1055,15 +1054,29 @@ function segsOf(words) {
 function bandAt(S, g, a) {
   const b = S.baseAt(g, a);
   let top = b - g.up, bot = b + g.down;
-  if (g.above) {
-    const o = g.above, oBot = S.baseAt(o, a) + o.down;
+  const o1 = nearAt(S, g, a, -1), o2 = nearAt(S, g, a, 1);
+  if (o1) {
+    const oBot = S.baseAt(o1, a) + o1.down;
     if (oBot > top) top = (top + oBot) / 2 + 0.3;
   }
-  if (g.below) {
-    const o = g.below, oTop = S.baseAt(o, a) - o.up;
+  if (o2) {
+    const oTop = S.baseAt(o2, a) - o2.up;
     if (oTop < bot) bot = (bot + oTop) / 2 - 0.3;
   }
   return [top, bot];
+}
+// nächste Zeile darüber (dir −1) bzw. darunter (+1), die an Stelle a tatsächlich Text hat
+function nearAt(S, g, a, dir) {
+  const list = dir < 0 ? g.ups : g.downs;
+  if (!list || !list.length) return null;
+  const b = S.baseAt(g, a), m = g.xh * 1.5;
+  let best = null, bd = Infinity;
+  for (const o of list) {
+    if (a < o.a0 - m || a > o.a1 + m) continue;
+    const dc = (S.baseAt(o, a) - b) * dir;
+    if (dc > g.xh * 0.8 && dc < bd) { bd = dc; best = o; }
+  }
+  return best;
 }
 function toPage(S, a, c) {
   return S.horiz ? [S.sign * a, -S.sign * c] : [S.sign * c, S.sign * a];
@@ -1153,7 +1166,8 @@ function rectsForRange(words, A, B) {
     const lo = a0 + (a1 - a0) * boundaryFrac(w, c0);
     const bandTop = Math.min(bandAt(S, g, lo)[0], bandAt(S, g, a1)[0]);
     let top = S.C[2 * k] - 0.6;
-    if (g.above) { const am = (lo + a1) / 2, oBot = S.baseAt(g.above, am) + g.above.down; top = Math.max(top, (oBot + bandTop) / 2); }
+    const am = (lo + a1) / 2, oa = nearAt(S, g, am, -1);
+    if (oa) { const oBot = S.baseAt(oa, am) + oa.down; top = Math.max(top, (oBot + bandTop) / 2); }
     if (top < bandTop - 0.18 * (g.up + g.down)) {
       const p1 = toPage(S, lo, top), p2 = toPage(S, a1 + 0.4, bandTop + 0.5);
       out.push([Math.min(p1[0], p2[0]), Math.min(p1[1], p2[1]), Math.max(p1[0], p2[0]), Math.max(p1[1], p2[1])]);
@@ -1227,7 +1241,7 @@ async function nativeWords(d, i) {
 }
 
 // ---------- Texterkennung im Hintergrund ----------
-const OCR_VERSION = 3;
+const OCR_VERSION = 4;
 const needsOcr = (o) => !o || (o.src === 'ocr' && (o.v || 1) < OCR_VERSION && o.words && o.words.length > 0);
 function nextOcrPage(d) {
   const n = d.pages.length;
