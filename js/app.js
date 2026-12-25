@@ -3,7 +3,7 @@ import * as pdfjs from '../vendor/pdfjs/pdf.min.mjs';
 import { PdfFile, FONTS, TEMPLATES } from './pdfio.js';
 import { inkOutline, hit, bbox, erasePartial, translate, straightLine, uid, PEN_KINDS } from './ink.js';
 import { recognize, POOL_SIZE } from './ocr.js';
-import { grayOf, findGutters } from './layout.js';
+import { grayOf, findGutters, maskNoise, gutterAt } from './layout.js';
 import * as store from './store.js';
 
 const base = new URL('../', import.meta.url);
@@ -1165,10 +1165,10 @@ function rectsForRange(words, A, B) {
     if (c1 < n || c1 <= c0) continue; // nur wenn das Wortende (dort sitzt die Hochzahl) mitmarkiert ist
     const lo = a0 + (a1 - a0) * boundaryFrac(w, c0);
     const bandTop = Math.min(bandAt(S, g, lo)[0], bandAt(S, g, a1)[0]);
-    let top = S.C[2 * k] - 0.6;
+    let top = S.C[2 * k] - 1;
     const am = (lo + a1) / 2, oa = nearAt(S, g, am, -1);
     if (oa) { const oBot = S.baseAt(oa, am) + oa.down; top = Math.max(top, (oBot + bandTop) / 2); }
-    if (top < bandTop - 0.18 * (g.up + g.down)) {
+    if (top < bandTop - Math.max(1.2, 0.1 * (g.up + g.down))) {
       const p1 = toPage(S, lo, top), p2 = toPage(S, a1 + 0.4, bandTop + 0.5);
       out.push([Math.min(p1[0], p2[0]), Math.min(p1[1], p2[1]), Math.max(p1[0], p2[0]), Math.max(p1[1], p2[1])]);
     }
@@ -1241,7 +1241,7 @@ async function nativeWords(d, i) {
 }
 
 // ---------- Texterkennung im Hintergrund ----------
-const OCR_VERSION = 4;
+const OCR_VERSION = 6;
 const needsOcr = (o) => !o || (o.src === 'ocr' && (o.v || 1) < OCR_VERSION && o.words && o.words.length > 0);
 function nextOcrPage(d) {
   const n = d.pages.length;
@@ -1357,6 +1357,31 @@ function setPageRotation(d, i, rot, auto) {
     if (D === d) toast(`Seite ${i + 1} lag quer und wurde automatisch gedreht.`, 3000);
   }
 }
+// Seite an den (evtl. schrägen) Lücken in Spalten/Seiten zerlegen, damit Zeilen nie über die Lücke hinweg erkannt werden
+function splitColumns(c, gutters) {
+  if (!gutters.length) return [];
+  const W = c.width, H = c.height;
+  const parts = [];
+  const bounds = [null, ...gutters, null];
+  for (let j = 0; j + 1 < bounds.length; j++) {
+    const L = bounds[j], R = bounds[j + 1];
+    // linke Grenze = rechte Kante der vorigen Lücke, rechte Grenze = linke Kante der nächsten
+    const lx = (y) => (L ? gutterAt(L, y)[1] : 0), rx = (y) => (R ? gutterAt(R, y)[0] : W);
+    const xa = Math.max(0, Math.floor(Math.min(lx(0), lx(H)))), xb = Math.min(W, Math.ceil(Math.max(rx(0), rx(H))));
+    if (xb - xa < 10) continue;
+    const straight = (!L || Math.abs(L[2]) < 1e-3) && (!R || Math.abs(R[2]) < 1e-3);
+    if (straight) { parts.push({ rect: { left: xa, top: 0, width: xb - xa, height: H } }); continue; }
+    const pc = document.createElement('canvas');
+    pc.width = xb - xa; pc.height = H;
+    const ctx = pc.getContext('2d');
+    ctx.drawImage(c, xa, 0, xb - xa, H, 0, 0, xb - xa, H);
+    ctx.fillStyle = '#fff';
+    if (L) { ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(lx(0) - xa, 0); ctx.lineTo(lx(H) - xa, H); ctx.lineTo(0, H); ctx.fill(); }
+    if (R) { ctx.beginPath(); ctx.moveTo(xb - xa, 0); ctx.lineTo(rx(0) - xa, 0); ctx.lineTo(rx(H) - xa, H); ctx.lineTo(xb - xa, H); ctx.fill(); }
+    parts.push({ canvas: pc, dx: xa });
+  }
+  return parts;
+}
 async function ocrPage(d, i, rotation = d.rot[i]) {
   const p = d.pages[i].proxy;
   const v1 = p.getViewport({ scale: 1, rotation });
@@ -1369,12 +1394,10 @@ async function ocrPage(d, i, rotation = d.rot[i]) {
   await p.render({ canvas: c, viewport: vp }).promise;
   // Doppelseiten/Spalten getrennt erkennen, damit Zeilen nie über die Buchmitte laufen
   const img = grayOf(c);
+  maskNoise(img, c);
   const gutters = findGutters(img);
-  const rects = [];
-  let x = 0;
-  for (const [g0, g1] of gutters) { rects.push({ left: x, top: 0, width: Math.max(1, g0 - x), height: c.height }); x = g1; }
-  if (gutters.length) rects.push({ left: x, top: 0, width: c.width - x, height: c.height });
-  const words = await recognize(c, (px, py) => vp.convertToPdfPoint(px, py), { rects, img, gutters });
+  const parts = splitColumns(c, gutters);
+  const words = await recognize(c, (px, py) => vp.convertToPdfPoint(px, py), { parts, img, gutters });
   c.width = 0; c.height = 0;
   return { words, split: gutters.length };
 }

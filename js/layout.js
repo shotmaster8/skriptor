@@ -32,22 +32,46 @@ export function grayOf(canvas) {
   return { gray, W, H, thr, bg };
 }
 
-// Senkrechte Lücken zwischen Seiten/Spalten. Gibt x-Bereiche [x0,x1] in Bildpixeln zurück.
+// Lücken zwischen Seiten/Spalten – auch leicht schräg (schief gescannte Seiten).
+// Rückgabe: [x0, x1, steigung, yc] in Bildpixeln; die Lücke liegt bei y auf x0 + (y - yc)·steigung … x1 + (y - yc)·steigung.
 // Text hat viele Hell-Dunkel-Wechsel je Pixelspalte; Bundschatten und Leerraum kaum.
 export function findGutters(img) {
+  let best = [], bestScore = 0;
+  for (let k = 0; k <= 24; k++) {
+    const deg = (k % 2 ? 1 : -1) * Math.ceil(k / 2) * 0.25; // 0, ±0.25, ±0.5 … ±3°
+    const slope = Math.tan((deg * Math.PI) / 180);
+    const g = guttersAt(img, slope);
+    // Bewertung: Breite der Lücken; leichte Bevorzugung kleiner Winkel
+    const score = g.reduce((a, q) => a + (q[1] - q[0]), 0) * (1 - Math.abs(deg) * 0.01);
+    // schräg nur, wenn es deutlich besser trennt als senkrecht (Doppelseiten haben meist eine gerade, breite Mitte)
+    if (k === 0 ? score > 0 : score > bestScore * (Math.abs(best[0] ? best[0][2] : 0) < 1e-6 ? 1.3 : 1.05)) { bestScore = score; best = g; }
+  }
+  // dicht beieinanderliegende Stücke (z. B. Bundschatten mit hellem Streifen) zu einer Lücke vereinen
+  const out = [];
+  for (const g of best) {
+    const last = out[out.length - 1];
+    if (last && g[0] - last[1] < img.W * 0.03) last[1] = g[1];
+    else out.push(g.slice());
+  }
+  return out;
+}
+function guttersAt(img, slope) {
   const { gray, W, H, thr } = img;
   const step = Math.max(1, Math.round(W / 1200));
   const cols = Math.floor(W / step);
   const T = new Float32Array(cols);
-  const y0 = Math.floor(H * 0.06), y1 = Math.floor(H * 0.94);
+  const y0 = Math.floor(H * 0.06), y1 = Math.floor(H * 0.94), yc = H / 2;
   for (let c = 0; c < cols; c++) {
-    const x = c * step;
-    let prev = gray[y0 * W + x] < thr, n = 0;
-    for (let y = y0 + 1; y < y1; y++) {
+    const x0 = c * step;
+    let prev = null, n = 0;
+    for (let y = y0; y < y1; y += 2) {
+      const x = Math.round(x0 + (y - yc) * slope);
+      if (x < 0 || x >= W) { prev = null; continue; }
       const ink = gray[y * W + x] < thr;
-      if (ink !== prev) { n++; prev = ink; }
+      if (prev !== null && ink !== prev) n++;
+      prev = ink;
     }
-    T[c] = n;
+    T[c] = n * 2;
   }
   // glätten
   const r = Math.max(2, Math.round(cols * 0.004));
@@ -76,20 +100,22 @@ export function findGutters(img) {
         // auf beiden Seiten muss richtiger Text stehen
         const side = Math.round(cols * 0.12);
         const mean = (a, b) => { let s = 0, n = 0; for (let q = Math.max(0, a); q < Math.min(cols, b); q++) { s += S[q]; n++; } return n ? s / n : 0; };
-        if (mean(start - side, start) > textLevel * 0.35 && mean(c, c + side) > textLevel * 0.35) out.push([start * step, c * step]);
+        if (mean(start - side, start) > textLevel * 0.35 && mean(c, c + side) > textLevel * 0.35) out.push([start * step, c * step, slope, yc]);
       }
       start = -1;
     }
   }
-  // nur die breiteste Lücke je Bereich behalten (z. B. Bundschatten)
   return out;
 }
+// x-Bereich einer Lücke in Bildzeile y
+export const gutterAt = (g, y) => { const d = (y - (g[3] || 0)) * (g[2] || 0); return [g[0] + d, g[1] + d]; };
 
 // Ist die Box eher Rauschen (Bundschatten, Rasterflecken) als ein Wort?
 // Echte Wörter haben 10–45 % dunkle Pixel; Schatten und Raster deutlich mehr.
 export function isNoise(img, b, gutters) {
   const cx = (b.x0 + b.x1) / 2;
-  for (const [g0, g1] of gutters || []) if (cx > g0 - 4 && cx < g1 + 4) return true;
+  const cy = (b.y0 + b.y1) / 2;
+  for (const g of gutters || []) { const [g0, g1] = gutterAt(g, cy); if (cx > g0 - 4 && cx < g1 + 4) return true; }
   const band = wordBand(img, b);
   if (band && band.ratio > 0.72) return true;
   // Raster/Körnung: kaum echte Tinte, aber viel Grau und zerrissene Flecken
@@ -206,7 +232,7 @@ export function extendEdges(img, b, base, xtop, minX, maxX) {
     let ink = 0, mid = 0, tr = 0, prev = false;
     for (let y = yA; y <= yB; y++) { const v = gray[y * W + x], d = v < thr; if (d) ink++; else if (v < midHi) mid++; if (y > yA && d !== prev) tr++; prev = d; }
     const n = yB - yA + 1;
-    return mid > 0.5 * n || tr > Math.max(6, 0.3 * n) ? -1 : ink > 0 ? 1 : 0;
+    return tr > Math.max(6, 0.3 * n) ? -1 : ink > 0 ? 1 : 0; // Raster ist vorher schon weiß übermalt; Schatten ist kein Grund zu stoppen
   };
   const maxGap = Math.max(2, Math.round(0.28 * xh)), maxExt = 1.6 * xh;
   const walk = (start, dir, limit) => {
@@ -225,4 +251,64 @@ export function extendEdges(img, b, base, xtop, minX, maxX) {
   const r = walk(Math.ceil(b.x1) + 1, 1, Math.min(W - 1, Math.floor(maxX)));
   if (r !== null && r - b.x1 > 0.25 * xh) { const t = texture(img, b.x1, yA, r, yB); if (t.mid < 0.45 && t.ink > 0.12) x1 = r + 1; }
   return x0 === b.x0 && x1 === b.x1 ? b : { x0, y0: b.y0, x1, y1: b.y1 };
+}
+
+// Rasterstreifen, Scannerränder und Schattenbalken über die ganze Seitenhöhe finden und weiß übermalen,
+// damit die Texterkennung dort keine Scheinwörter liest und angrenzende Buchstaben nicht verliert.
+export function maskNoise(img, canvas) {
+  const { gray, W, H, thr } = img;
+  const bg = img.bg || 235, midHi = Math.max(thr + 5, bg - Math.max(8, 0.12 * (bg - thr)));
+  const y0 = Math.floor(H * 0.06), y1 = Math.floor(H * 0.94), n = y1 - y0, K = 5, CH = 64;
+  // Körnung: Streuung der Pixel in kleinen Abschnitten (Raster streut stark, Papier und weiche Schatten kaum)
+  const hist = new Uint16Array(256);
+  const grain = (x) => {
+    const vals = [];
+    for (let ya = y0; ya + CH <= y1; ya += CH) {
+      hist.fill(0); let c = 0;
+      for (let y = ya; y < ya + CH; y++) for (let xx = x; xx < x + K; xx++) { hist[gray[y * W + xx]]++; c++; }
+      if (c < 50) continue;
+      let acc = 0, q1 = -1, q3 = -1;
+      for (let v = 0; v < 256; v++) { acc += hist[v]; if (q1 < 0 && acc >= c * 0.25) q1 = v; if (acc >= c * 0.75) { q3 = v; break; } }
+      vals.push(q3 - q1);
+    }
+    if (vals.length < 3) return 0;
+    vals.sort((a, b) => a - b);
+    return vals[vals.length >> 1];
+  };
+  const cand = new Uint8Array(W), paper = [];
+  for (let x = 0; x + K <= W; x++) {
+    let rowsAny = 0, dk = 0, md = 0;
+    for (let y = y0; y < y1; y++) {
+      let any = false;
+      for (let xx = x; xx < x + K; xx++) { const v = gray[y * W + xx]; if (v < thr) { dk++; any = true; } else if (v < midHi) md++; }
+      if (any) rowsAny++;
+    }
+    const fa = rowsAny / n, fd = dk / (n * K), fm = md / (n * K);
+    if (fa > 0.75 || fm > 0.5) cand[x] = 1;
+    else if (fd < 0.02 && fm < 0.15 && paper.length < 400) paper.push(x);
+  }
+  if (!cand.some((v) => v)) return [];
+  const ps = [];
+  for (let j = 0; j < paper.length; j += Math.max(1, Math.floor(paper.length / 25))) ps.push(grain(paper[j]));
+  ps.sort((a, b) => a - b);
+  const pq = ps.length ? Math.max(3, ps[ps.length >> 1]) : 8;
+  const noise = new Uint8Array(W);
+  for (let x = 0; x + K <= W; x++) if (cand[x] && grain(x) > Math.max(8, 1.8 * pq)) noise[x] = 1;
+  const minW = Math.max(6, Math.round(W * 0.012));
+  const out = [];
+  let s = -1, gap = 0;
+  for (let x = 0; x <= W; x++) {
+    const v = x < W && noise[x];
+    if (v) { if (s < 0) s = x; gap = 0; continue; }
+    if (s >= 0 && x < W && ++gap <= 3) continue; // kleine Lücken überbrücken
+    if (s >= 0) { const e = x - gap + K - 3; if (e - s >= minW) out.push([s + 1, Math.min(W - 1, e)]); s = -1; gap = 0; }
+  }
+  if (!out.length) return out;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';
+  for (const [a, b] of out) {
+    ctx.fillRect(a, 0, b - a + 1, H);
+    for (let y = 0; y < H; y++) gray.fill(255, y * W + a, y * W + b + 1);
+  }
+  return out;
 }

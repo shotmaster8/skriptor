@@ -43,11 +43,14 @@ export async function recognize(canvas, toPdf, opts = {}) {
   try { return await recognizeWith(await slot.w, canvas, toPdf, opts); } finally { release(slot); }
 }
 async function recognizeWith(worker, canvas, toPdf, opts) {
-  const rects = opts.rects && opts.rects.length ? opts.rects : [null];
+  // Teile: Rechtecke im Bild oder eigene (zugeschnittene) Bilder mit Versatz dx
+  const parts = opts.parts && opts.parts.length ? opts.parts : (opts.rects && opts.rects.length ? opts.rects : [null]).map((r) => ({ rect: r }));
   const words = [];
   let line = 0, score = 0;
-  for (const rect of rects) {
-    const { data } = await worker.recognize(canvas, rect ? { rectangle: rect } : {}, { blocks: true, text: false });
+  const shift = (q, dx) => (dx ? { ...q, x0: q.x0 + dx, x1: q.x1 + dx } : q);
+  for (const part of parts) {
+    const dx = part.dx || 0;
+    const { data } = await worker.recognize(part.canvas || canvas, part.rect ? { rectangle: part.rect } : {}, { blocks: true, text: false });
     for (const b of data.blocks || []) {
       for (const p of b.paragraphs || []) {
         for (const l of p.lines || []) {
@@ -62,8 +65,9 @@ async function recognizeWith(worker, canvas, toPdf, opts) {
               t = clean;
             }
             if (w.confidence >= 70 && /\p{L}{3,}/u.test(t)) score++;
-            let bb = w.bbox;
-            let sy = w.symbols || [];
+            let bb = shift(w.bbox, dx);
+            let sy = (w.symbols || []).map((q) => (dx ? { ...q, bbox: shift(q.bbox, dx) } : q));
+            const wb0 = bb;
             if (opts.img) {
               const tb = trimNoise(opts.img, bb);
               if (tb !== bb) {
@@ -88,7 +92,7 @@ async function recognizeWith(worker, canvas, toPdf, opts) {
               const xh = base - xtop;
               bb = { x0: bb.x0, y0: Math.max(bb.y0, xtop - 1.15 * xh), x1: bb.x1, y1: Math.min(bb.y1, base + 0.8 * xh) };
               const nb = extendEdges(opts.img, bb, base, xtop, prevX1 + 1, bb.x1 + 3 * xh);
-              if (nb !== bb) { bb = nb; if (nb.x0 < w.bbox.x0) sy = []; }
+              if (nb !== bb) { bb = nb; if (nb.x0 < wb0.x0) sy = []; }
             }
             prevX1 = bb.x1;
             // Hochzahl (Fußnote) rechts am Wort mitnehmen
